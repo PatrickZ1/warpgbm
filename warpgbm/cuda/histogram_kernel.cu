@@ -15,13 +15,18 @@
 //   order      : row ids grouped by segment; segment s holds order[seg_start[s] : + seg_len[s]]
 //   seg_slot   : output slot of segment s; tile_offset[s] = first tile of segment s (exclusive
 //                prefix sum of ceil(seg_len / tile_rows), S + 1 entries)
+//   seg_era0   : first era of segment s's era window: every row of segment s has an era in
+//                [seg_era0[s], seg_era0[s] + W) (W = E and seg_era0 = 0 without windows)
 // Output
 //   hist       : [slots, F, E, B, C], C = K + Kh + 1 channels [grad | hess | count], zeroed.
 //                int64 -> deterministic fixed-point sums, float32 -> float sums (see Acc).
 //
 // grid = (tile, feature group, channel chunk). Every block handles one tile of at most tile_rows
-// rows of one segment and a group of FG features, accumulates into shared [FG, E, B, chunk]
-// histograms and flushes them with one global atomic per non-zero entry. Within a warp,
+// rows of one segment and a group of FG features, accumulates into shared [FG, W, B, chunk]
+// histograms (the segment's era window) and flushes them with one global atomic per non-zero
+// entry. With many eras, the caller splits every node into segments of W consecutive eras (era
+// windows), so that the shared histograms stay small (several features per block, little
+// zeroing and flushing per tile) however many eras there are. Within a warp,
 // G = min(32, next_pow2(chunk)) lanes share one row and take its channels: the shared-memory
 // addresses of a warp instruction are consecutive (no bank conflicts), the reads of grads[row, :]
 // are coalesced, and a row's values are loaded and converted once for all features of the group.
@@ -142,11 +147,12 @@ __global__ void histogram_level_kernel(
     const int32_t *__restrict__ seg_len,
     const int32_t *__restrict__ seg_slot,
     const int32_t *__restrict__ tile_offset,
+    const int32_t *__restrict__ seg_era0,
     int S,
     const int32_t *__restrict__ feature_indices,
     const int32_t *__restrict__ era_indices,
     typename Acc<DET>::out_t *__restrict__ hist,
-    int F, int E, int B, int C, int K, int Kh,
+    int F, int E, int W, int B, int C, int K, int Kh,
     int chunk, int G, int tile_rows,
     const float *__restrict__ scales)
 {
@@ -164,11 +170,12 @@ __global__ void histogram_level_kernel(
     const int64_t r1 = min(r0 + tile_rows, static_cast<int64_t>(seg_start[s]) + seg_len[s]);
 
     extern __shared__ unsigned char shraw[];
-    // [FG, E, B, cc] followed by a scratch tail of 32 * NV entries: additions of inactive lanes
+    // [FG, W, B, cc] followed by a scratch tail of 32 * NV entries: additions of inactive lanes
     // (value 0) may reach past the last bin, and features beyond the group (nf < FG) add there,
     // so the atomics below need no branches
     shared_t *sh = reinterpret_cast<shared_t *>(shraw);
-    const int per_feature = E * B * cc;
+    const int era0 = seg_era0[s];
+    const int per_feature = W * B * cc;
     const int n_sh = nf * per_feature;
     const int trash = FG * per_feature;
     for (int i = threadIdx.x; i < trash + 32 * NV; i += blockDim.x)
@@ -224,7 +231,7 @@ __global__ void histogram_level_kernel(
         const int64_t i = base + lane;
         const bool in = i < r1;
         const int row = in ? order[i] : 0;
-        const int era_off = in ? era_indices[row] * B * cc : 0;
+        const int era_off = in ? (era_indices[row] - era0) * B * cc : 0;
         int bin_off[FG];
 #pragma unroll
         for (int q = 0; q < FG; ++q)
@@ -261,15 +268,22 @@ __global__ void histogram_level_kernel(
     }
     __syncthreads();
 
+    // Local eras beyond E (last, partial window) have no rows and stay 0
+    const int n_eb = min(W, E - era0) * B; // (era, bin) entries of the window that exist
     for (int i = threadIdx.x; i < n_sh; i += blockDim.x)
     {
+        const shared_t v = sh[i];
+        if (v == 0u)
+            continue;
         const int q = i / per_feature;
         const int rest = i - q * per_feature;
-        const int eb = rest / cc;
+        const int eb = rest / cc; // local era * B + bin
         const int c = rest - eb * cc;
+        if (eb >= n_eb)
+            continue;
         typename Acc<DET>::out_t *out =
-            hist + ((static_cast<int64_t>(seg_slot[s]) * F + f0 + q) * E) * B * C;
-        Acc<DET>::flush(&out[static_cast<int64_t>(eb) * C + c0 + c], sh[i],
+            hist + ((static_cast<int64_t>(seg_slot[s]) * F + f0 + q) * E + era0) * B * C;
+        Acc<DET>::flush(&out[static_cast<int64_t>(eb) * C + c0 + c], v,
                         1.0f / channel_scale(scales, c0 + c, K, Kh));
     }
 }
@@ -287,6 +301,7 @@ __global__ void histogram_level_global_kernel(
     const int32_t *__restrict__ seg_len,
     const int32_t *__restrict__ seg_slot,
     const int32_t *__restrict__ tile_offset,
+    const int32_t *__restrict__ seg_era0,
     int S,
     const int32_t *__restrict__ feature_indices,
     const int32_t *__restrict__ era_indices,
@@ -343,6 +358,51 @@ static int max_shared_bytes(int device)
     return max_shared;
 }
 
+// Launch configuration of histogram_level_kernel for era windows of W eras (W = E: no windows)
+struct HistPlan
+{
+    bool use_shared; // false: global-memory fallback
+    int chunk, n_chunks, G, FG, NV;
+    int64_t shared;
+};
+
+static HistPlan plan_histogram(int W, int B, int C, int F, int64_t sh_limit)
+{
+    HistPlan p{};
+    const int64_t entry = sizeof(unsigned int);
+    const int64_t eb_bytes = static_cast<int64_t>(W) * B * entry;
+    // Channels per block: limited by shared memory and by MAX_VALS registers per lane
+    const int64_t tail_bytes = 32 * MAX_VALS * entry;
+    int chunk = static_cast<int>(std::min<int64_t>({static_cast<int64_t>(C), (sh_limit - tail_bytes) / eb_bytes, 32 * MAX_VALS}));
+    p.use_shared = chunk >= 1;
+    if (!p.use_shared)
+        return p;
+    // Balance the channel chunks: e.g. 41 channels with room for 32 -> 2 x 21
+    p.n_chunks = (C + chunk - 1) / chunk;
+    p.chunk = (C + p.n_chunks - 1) / p.n_chunks;
+    // Lanes per row; chunk <= 32 * MAX_VALS, so a lane holds at most MAX_VALS channels
+    p.G = std::min(32, next_pow2(p.chunk));
+    // Features per block: up to 8 that fit into 32 KB (several blocks per SM)
+    const int64_t feature_bytes = eb_bytes * p.chunk;
+    p.FG = 1;
+    while (p.FG < 8 && p.FG < F && 2 * p.FG * feature_bytes + tail_bytes <= std::min<int64_t>(sh_limit, 32 * 1024))
+        p.FG *= 2;
+    p.NV = (p.chunk + p.G - 1) / p.G;
+    p.shared = p.FG * feature_bytes + tail_bytes;
+    return p;
+}
+
+// (use_shared, channel chunk, features per block, shared bytes) for era windows of W eras on the
+// current device (used by the Python side to choose W)
+std::vector<int64_t> histogram_plan(int64_t W, int64_t B, int64_t C, int64_t F)
+{
+    int device = 0;
+    cudaGetDevice(&device);
+    const HistPlan p = plan_histogram(static_cast<int>(W), static_cast<int>(B), static_cast<int>(C),
+                                      static_cast<int>(F), max_shared_bytes(device));
+    return {p.use_shared ? 1 : 0, p.chunk, p.FG, p.shared};
+}
+
 void launch_histogram_level(
     const at::Tensor &bins,            // [F_master, N_total] int8
     const at::Tensor &grads,           // [N_total, K] float32
@@ -353,17 +413,19 @@ void launch_histogram_level(
     const at::Tensor &seg_len,         // [S] int32
     const at::Tensor &seg_slot,        // [S] int32
     const at::Tensor &tile_offset,     // [S + 1] int32
+    const at::Tensor &seg_era0,        // [S] int32 first era of every segment's window
     const at::Tensor &feature_indices, // [F] int32
     const at::Tensor &era_indices,     // [N_total] int32
     at::Tensor &hist,                  // [slots, F, E, B, C] int64 or float32, zero-initialized
     const at::Tensor &scales,          // [3] float32 fixed-point scales (grad, hess, count)
     int64_t max_tiles,                 // upper bound of tile_offset[S]
-    int tile_rows)
+    int tile_rows,
+    int64_t window)                    // eras per segment window W (1 <= W <= E)
 {
     const at::cuda::OptionalCUDAGuard guard(device_of(bins));
     const std::initializer_list<const at::Tensor *> tensors = {
         &grads, &hess, &row_weight, &order, &seg_start, &seg_len, &seg_slot, &tile_offset,
-        &feature_indices, &era_indices, &hist, &scales};
+        &seg_era0, &feature_indices, &era_indices, &hist, &scales};
     for (const at::Tensor *t : tensors)
         TORCH_CHECK(bins.is_cuda() && t->device() == bins.device(),
                     "histogram kernel tensors must be on the same CUDA device");
@@ -372,7 +434,7 @@ void launch_histogram_level(
     TORCH_CHECK(grads.dim() == 2 && grads.is_contiguous() && hess.is_contiguous() && row_weight.is_contiguous(),
                 "grads, hess and row_weight must be contiguous");
     TORCH_CHECK(hist.dim() == 5 && hist.is_contiguous(), "hist must be a contiguous [slots, F, E, B, C] tensor");
-    for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&order, &seg_start, &seg_len, &seg_slot, &tile_offset, &feature_indices, &era_indices})
+    for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&order, &seg_start, &seg_len, &seg_slot, &tile_offset, &seg_era0, &feature_indices, &era_indices})
         TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous(), "index tensors must be contiguous int32");
 
     const int S = static_cast<int>(seg_start.size(0));
@@ -388,45 +450,36 @@ void launch_histogram_level(
     TORCH_CHECK(F <= 65535, "at most 65535 features per histogram launch");
     const bool det = hist.scalar_type() == at::kLong;
     TORCH_CHECK(det || hist.scalar_type() == at::kFloat, "hist must be int64 (deterministic) or float32");
+    TORCH_CHECK(seg_era0.size(0) == S && seg_slot.size(0) == S && seg_len.size(0) == S && tile_offset.size(0) == S + 1,
+                "segment arrays must have S (tile_offset S + 1) entries");
+    TORCH_CHECK(window >= 1 && window <= std::max(E, 1), "era window must be in [1, E]");
+    const int W = static_cast<int>(window);
 
     if (S == 0 || F == 0 || max_tiles <= 0)
         return;
 
     int device = 0;
     cudaGetDevice(&device);
-    const int64_t sh_limit = max_shared_bytes(device);
-    const int64_t entry = sizeof(unsigned int);
-    const int64_t eb_bytes = static_cast<int64_t>(E) * B * entry;
-    // Channels per block: limited by shared memory and by MAX_VALS registers per lane
-    const int64_t tail_bytes = 32 * MAX_VALS * entry;
-    int chunk = static_cast<int>(std::min<int64_t>({static_cast<int64_t>(C), (sh_limit - tail_bytes) / eb_bytes, 32 * MAX_VALS}));
+    const HistPlan plan = plan_histogram(W, B, C, F, max_shared_bytes(device));
+    int chunk = plan.chunk;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const int threads = 256;
 
 #define WARPGBM_HIST_ARGS(DET_)                                                                 \
     bins.data_ptr<int8_t>(), N_total, grads.data_ptr<float>(), hess.data_ptr<float>(),          \
         row_weight.data_ptr<float>(), order.data_ptr<int32_t>(), seg_start.data_ptr<int32_t>(), \
-        seg_len.data_ptr<int32_t>(), seg_slot.data_ptr<int32_t>(), tile_offset.data_ptr<int32_t>(), S, \
+        seg_len.data_ptr<int32_t>(), seg_slot.data_ptr<int32_t>(), tile_offset.data_ptr<int32_t>(), \
+        seg_era0.data_ptr<int32_t>(), S,                                                        \
         feature_indices.data_ptr<int32_t>(), era_indices.data_ptr<int32_t>(),                  \
         reinterpret_cast<Acc<DET_>::out_t *>(hist.data_ptr())
-    if (chunk >= 1)
+    if (plan.use_shared)
     {
-        // Balance the channel chunks: e.g. 41 channels with room for 32 -> 2 x 21
-        const int n_chunks = (C + chunk - 1) / chunk;
-        chunk = (C + n_chunks - 1) / n_chunks;
-        // Lanes per row; chunk <= 32 * MAX_VALS, so a lane holds at most MAX_VALS channels
-        const int G = std::min(32, next_pow2(chunk));
-        // Features per block: up to 8 that fit into 32 KB (several blocks per SM)
-        const int64_t feature_bytes = eb_bytes * chunk;
-        int FG = 1;
-        while (FG < 8 && FG < F && 2 * FG * feature_bytes + tail_bytes <= std::min<int64_t>(sh_limit, 32 * 1024))
-            FG *= 2;
-        const int NV = (chunk + G - 1) / G;
-        dim3 grid(static_cast<unsigned int>(max_tiles), (F + FG - 1) / FG, n_chunks);
-        const size_t shared = static_cast<size_t>(FG * feature_bytes + tail_bytes);
+        const int G = plan.G, FG = plan.FG, NV = plan.NV;
+        dim3 grid(static_cast<unsigned int>(max_tiles), (F + FG - 1) / FG, plan.n_chunks);
+        const size_t shared = static_cast<size_t>(plan.shared);
 #define WARPGBM_HIST_LAUNCH(DET_, FG_, NV_)                                         \
     histogram_level_kernel<DET_, FG_, NV_><<<grid, threads, shared, stream>>>(      \
-        WARPGBM_HIST_ARGS(DET_), F, E, B, C, K, Kh, chunk, G, tile_rows, scales.data_ptr<float>())
+        WARPGBM_HIST_ARGS(DET_), F, E, W, B, C, K, Kh, chunk, G, tile_rows, scales.data_ptr<float>())
 #define WARPGBM_HIST_NV(DET_, FG_)                                   \
     switch (NV)                                                      \
     {                                                                \

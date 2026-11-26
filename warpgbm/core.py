@@ -201,8 +201,10 @@ _RECORD_TRAINING_LOSS = ("eval", "all", "none")
 _VALIDATED_HYPERPARAMS = (
     "objective", "num_bins", "max_depth", "learning_rate", "n_estimators", "min_child_weight",
     "min_split_gain", "L2_reg", "device", "colsample_bytree", "monotonic_constraints",
-    "min_sum_hessian", "prebinned", "record_training_loss", "deterministic",
+    "min_sum_hessian", "prebinned", "record_training_loss", "deterministic", "empty_bin_rule",
+    "leaf_l2_reg",
 )
+_EMPTY_BIN_RULES = ("era", "node")
 
 
 class WarpGBM(BaseEstimator, RegressorMixin):
@@ -213,6 +215,11 @@ class WarpGBM(BaseEstimator, RegressorMixin):
     prebinned_ = False
     record_training_loss = "all"
     deterministic = True
+    empty_bin_rule = "era"
+    leaf_l2_reg = None
+    # Smallest number of eras for which nodes are split into era windows (see _plan_era_windows)
+    _era_window_min_eras = 16
+    fit_stats_ = None
     # Trees: immutable blocks of rounds (warpgbm/forest.py), shared by copies, forks and slices,
     # and the rounds of the running fit (_builder)
     _blocks = ()
@@ -257,7 +264,9 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         verbose=True,
         prebinned=None,
         record_training_loss="eval",
-        deterministic=True,
+        deterministic=False,
+        empty_bin_rule="era",
+        leaf_l2_reg=None,
     ):
         # Validate arguments
         self._validate_hyperparams(
@@ -276,6 +285,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             prebinned=prebinned,
             record_training_loss=record_training_loss,
             deterministic=deterministic,
+            empty_bin_rule=empty_bin_rule,
+            leaf_l2_reg=leaf_l2_reg,
         )
 
         self.objective = objective
@@ -312,6 +323,9 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         self.prebinned = prebinned
         self.record_training_loss = record_training_loss
         self.deterministic = deterministic
+        self.empty_bin_rule = empty_bin_rule
+        self.leaf_l2_reg = leaf_l2_reg
+        self.fit_stats_ = None
         self.prebinned_ = False
         self._rng = None
         self.label_encoder = None
@@ -411,6 +425,16 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             raise TypeError(f"prebinned must be None, True or False, got {kwargs['prebinned']!r}.")
         if not isinstance(kwargs["deterministic"], (bool, np.bool_)):
             raise TypeError(f"deterministic must be True or False, got {kwargs['deterministic']!r}.")
+        if kwargs["empty_bin_rule"] not in _EMPTY_BIN_RULES:
+            raise ValueError(
+                f"empty_bin_rule must be one of {_EMPTY_BIN_RULES}, got {kwargs['empty_bin_rule']!r}."
+            )
+        leaf_l2 = kwargs["leaf_l2_reg"]
+        if leaf_l2 is not None:
+            if isinstance(leaf_l2, bool) or not isinstance(leaf_l2, (float, int, np.floating, np.integer)):
+                raise TypeError(f"leaf_l2_reg must be None or a float, got {type(leaf_l2)}.")
+            if leaf_l2 < 0:
+                raise ValueError("leaf_l2_reg must be non-negative.")
         if kwargs["record_training_loss"] not in _RECORD_TRAINING_LOSS:
             raise ValueError(
                 f"record_training_loss must be one of {_RECORD_TRAINING_LOSS}, "
@@ -1148,13 +1172,33 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             (weight == weight[:, :1]).all()
         )
         self.row_weight_gpu = (weight[:, 0] if self._unit_hessian else self.tw.row_weight).contiguous()
-        self._tile_rows_ = self._tile_rows(self.num_eras, self.num_bins + 1)
+        # Without missing values in the training data, the histograms have no NaN bin and the
+        # NaN-left split candidates are dropped (decided per fit; trees of earlier fits are kept)
+        self.has_missing_ = bool(self.bins_fm.numel() and int(self.bins_fm.amax()) >= self.nan_bin)
+        self._hist_bins = self.num_bins + int(self.has_missing_)
+        self._n_cand = self.num_bins * (2 if self.has_missing_ else 1)
+        full_channels = self.num_outputs * (1 if self._unit_hessian else 2) + 1
+        self._plan_era_windows(full_channels)
+        self._tile_rows_ = self._tile_rows(self._era_window, self._hist_bins)
         self._count_scale = self._device_scale(self.row_weight_gpu)
         self._has_monotone = bool(np.any(self.monotonic_constraints_vector_))
         self._mono_vec_gpu = torch.from_numpy(self.monotonic_constraints_vector_).to(self.device)
         free_bytes, _ = torch.cuda.mem_get_info(torch.device(self.device))
         self._hist_budget = _HIST_MEMORY_FRACTION * free_bytes
         self._tree_graphs = {}
+        self.fit_stats_ = {
+            "has_missing": self.has_missing_,
+            "hist_bins": self._hist_bins,
+            "num_eras": self.num_eras,
+            "era_window": self._era_window,
+            "era_blocks": self._n_era_blocks,
+            "hist_features_per_block": self._hist_fg,
+            "tile_rows": self._tile_rows_,
+            "hist_budget_bytes": int(self._hist_budget),
+            # level -> "whole" (histograms of the level kept, sibling subtraction) or "chunked"
+            # (built directly in chunks of nodes; see _level_splits), for the last fitted shape
+            "level_modes": {},
+        }
 
         # ─── Initial scores ───
         if continuing:
@@ -1237,6 +1281,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         self.bin_indices = None
         self.bins_fm = None
         self.era_indices = None
+        self._era_block = None
+        self._seg_era0_base = None
         self._row_ids = None
         self._ones_i64 = None
         self._tree_graphs = {}
@@ -1449,12 +1495,54 @@ class WarpGBM(BaseEstimator, RegressorMixin):
     # deterministic=False float32 (float atomics, half the memory and traffic).
 
     @staticmethod
-    def _tile_rows(num_eras, num_hist_bins):
+    def _tile_rows(window_eras, num_hist_bins):
         """Rows per histogram block; the fixed-point scales are derived from it."""
         rows = 1024
-        while rows < 2 * num_eras * num_hist_bins and rows < 8192:
+        while rows < 2 * window_eras * num_hist_bins and rows < 8192:
             rows *= 2
         return rows
+
+    def _plan_era_windows(self, num_channels):
+        """
+        Era windows of the histogram kernel. A block accumulates the [W, B, C] histograms of its
+        segment's eras in shared memory. With many eras the full [E, B, C] would only fit for one
+        feature per block, and every tile would zero and flush all E eras although its rows
+        touch a few. So nodes are split into segments of W consecutive eras (era windows, rows
+        grouped by (node, era block) per level): W is the largest window for which a block takes
+        8 features, balanced over the windows. Sets _era_window, _n_era_blocks, _era_block (era
+        block of every row, or None) and _seg_era0_base (first era of every window).
+        """
+        E, B = self.num_eras, self._hist_bins
+        kernel = _get_node_kernel()
+
+        def plan(w):  # (use_shared, chunk, features per block, shared bytes)
+            return kernel.histogram_plan(int(w), int(B), int(num_channels), 65535)
+
+        W = E
+        full = plan(E)
+        if E >= self._era_window_min_eras and (not full[0] or full[2] < 8):
+            one = plan(1)
+            if one[0] and one[2] == 8:
+                lo, hi = 1, E  # largest w with 8 features per block: plan(lo) ok, plan(hi) not
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    p = plan(mid)
+                    if p[0] and p[2] == 8:
+                        lo = mid
+                    else:
+                        hi = mid
+                n_blocks = -(-E // lo)
+                W = -(-E // n_blocks)
+        self._era_window = W
+        self._n_era_blocks = -(-E // W) if E else 1
+        self._hist_fg = int(plan(W)[2])
+        if self._n_era_blocks > 1:
+            self._era_block = (self.era_indices // W).to(torch.int32)
+        else:
+            self._era_block = None
+        self._seg_era0_base = (
+            torch.arange(self._n_era_blocks, dtype=torch.int32, device=self.device) * W
+        )
 
     def _device_scale(self, values):
         """
@@ -1480,6 +1568,10 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         inv = torch.cat([inv[0].expand(Kc), inv[1].expand(Kh), inv[2:3]])
         return acc.float() * inv
 
+    def _leaf_l2(self):
+        """L2 regularization of the leaf values G / (H + lambda): leaf_l2_reg, or L2_reg if None."""
+        return float(self.L2_reg if self.leaf_l2_reg is None else self.leaf_l2_reg)
+
     def _count(self, index, n):
         """Occurrences of 0 … n-1 in index [N] (bincount without its host sync)."""
         counts = torch.zeros(n, dtype=torch.int64, device=self.device)
@@ -1487,21 +1579,30 @@ class WarpGBM(BaseEstimator, RegressorMixin):
 
     def _level_bytes(self, num_features, num_channels):
         """(histogram bytes, split buffer bytes) per node."""
-        E, B, n_cand = self.num_eras, self.num_bins + 1, 2 * self.num_bins
+        E, B, n_cand = self.num_eras, self._hist_bins, self._n_cand
         elem = 8 if self.deterministic else 4
         hist = num_features * E * B * num_channels * elem
-        split = num_features * n_cand * (4 * E + 9)
+        split = num_features * n_cand * 9  # gain, agree (float32), mono_ok (uint8)
         return hist, split
 
     def _build_histograms(self, node, build, slot_of_node, max_rows, out, grad, hess_ch, scales):
         """Histograms of the nodes with build[j] (rows with node_of_row == j) into out[slot_of_node[j]]."""
         n_nodes = build.numel()
         T = self._tile_rows_
-        key = torch.where(build[node.long()], node, n_nodes)
+        nEB = self._n_era_blocks
+        # Segments: one per (node, era window); the stable sort keeps rows in row order within one
+        S = n_nodes * nEB
+        if nEB == 1:
+            key = torch.where(build[node.long()], node, S)
+            seg_slot = slot_of_node
+        else:
+            key = torch.where(build[node.long()], node * nEB + self._era_block, S)
+            seg_slot = slot_of_node.repeat_interleave(nEB)
+        seg_era0 = self._seg_era0_base.repeat(n_nodes)
         order = torch.argsort(key, stable=True).to(torch.int32)
-        seg_len = self._count(key, n_nodes + 1)[:n_nodes]
+        seg_len = self._count(key, S + 1)[:S]
         seg_start = torch.cumsum(seg_len, 0) - seg_len
-        tile_offset = torch.zeros(n_nodes + 1, dtype=torch.int64, device=self.device)
+        tile_offset = torch.zeros(S + 1, dtype=torch.int64, device=self.device)
         tile_offset[1:] = torch.cumsum((seg_len + T - 1) // T, 0)
         _get_node_kernel().histogram_level(
             self.bins_fm,
@@ -1511,22 +1612,23 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             order,
             seg_start.to(torch.int32),
             seg_len.to(torch.int32),
-            slot_of_node.to(torch.int32),
+            seg_slot.to(torch.int32),
             tile_offset.to(torch.int32),
+            seg_era0,
             self.feat_indices_tree,
             self.era_indices,
             out,
             scales,
-            (max_rows + T - 1) // T + n_nodes,
+            (max_rows + T - 1) // T + S,
             T,
+            self._era_window,
         )
 
     def _split_and_select(self, hist, active_u8, scales, mono_req, Kc, best, best_gain, best_era):
         """Best split of every active node of hist [S, F, E, B, C] into best / best_gain / best_era."""
         S, F = hist.shape[:2]
-        n_cand = 2 * self.num_bins
+        n_cand = self._n_cand
         kernel = _get_node_kernel()
-        era_gain = torch.empty((S, F, self.num_eras, n_cand), device=self.device)
         gain = torch.empty((S, F, n_cand), device=self.device)
         agree = torch.empty_like(gain)
         mono_ok = None
@@ -1541,14 +1643,20 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             float(self.min_sum_hessian),
             float(self.L2_reg),
             Kc,
-            era_gain,
+            self.has_missing_,
+            self.empty_bin_rule == "node",
             gain,
             agree,
             mono_ok,
         )
         kernel.select_split(
-            gain, agree, mono_ok, era_gain, active_u8, float(self.min_split_gain),
-            best, best_gain, best_era,
+            gain, agree, mono_ok, active_u8, float(self.min_split_gain), self.num_eras > 1, best
+        )
+        # Per-era gains of the chosen splits (importance), recomputed from the histograms
+        kernel.winner_era_gain(
+            hist, active_u8, best, scales, float(self.min_child_weight),
+            float(self.min_sum_hessian), float(self.L2_reg), Kc, self.has_missing_,
+            self.empty_bin_rule == "node", best_gain, best_era,
         )
 
     def _level_splits(self, d, node, active, counts, prev, grad, hess_ch, scales, mono_req):
@@ -1563,7 +1671,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         dev = self.device
         Kc, C = grad.shape[1], grad.shape[1] + hess_ch.shape[1] + 1
         F = self.feat_indices_tree.numel()
-        shape = (F, self.num_eras, self.num_bins + 1, C)
+        shape = (F, self.num_eras, self._hist_bins, C)
         dtype = torch.int64 if self.deterministic else torch.float32
         hist_bytes, split_bytes = self._level_bytes(F, C)
         best = torch.empty(n_d, dtype=torch.int32, device=dev)
@@ -1573,7 +1681,10 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         slots = torch.arange(n_d, dtype=torch.int32, device=dev)
 
         n_prev = n_d // 2 if hist_prev is not None else 0
-        if (n_prev + n_d) * hist_bytes + n_d * split_bytes <= self._hist_budget:
+        whole = (n_prev + n_d) * hist_bytes + n_d * split_bytes <= self._hist_budget
+        if self.fit_stats_ is not None:
+            self.fit_stats_["level_modes"][d] = "whole" if whole else "chunked"
+        if whole:
             if hist_prev is None:
                 hist = torch.zeros((n_d,) + shape, dtype=dtype, device=dev)
                 self._build_histograms(node, active, slots, self.num_samples, hist, grad, hess_ch, scales)
@@ -1688,7 +1799,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         C = Kc + Kh + 1
         D = self.max_depth
         Bv = self.num_bins
-        n_cand = 2 * Bv
+        n_cand = self._n_cand
         feats = self.feat_indices_tree.long()
         mono = self._has_monotone
         mono_req = (
@@ -1720,7 +1831,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             sums = self._acc_to_float(sums, scales, Kc, Kh)
             G = sums[:, :Kc]
             H = sums[:, Kc : Kc + Kh] if Kh else sums[:, -1:].expand(-1, Kc)
-            val = G / (H + self.L2_reg)
+            val = G / (H + self._leaf_l2())
             if mono:
                 if d == 0:
                     lower = torch.full((1, Kc), float("-inf"), device=dev)
@@ -2726,6 +2837,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             "prebinned": self.prebinned,
             "record_training_loss": self.record_training_loss,
             "deterministic": self.deterministic,
+            "empty_bin_rule": self.empty_bin_rule,
+            "leaf_l2_reg": self.leaf_l2_reg,
             # Trained state
             "objective_": self.objective_,
             "forest_blocks": list(self._forest_blocks()),
@@ -2813,6 +2926,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         # Older models used the training-time behaviour of their version: every round
         self.record_training_loss = state.get("record_training_loss", "all")
         self.deterministic = state.get("deterministic", True)
+        self.empty_bin_rule = state.get("empty_bin_rule", "era")
+        self.leaf_l2_reg = state.get("leaf_l2_reg", None)
 
         # Restore trained state
         self.objective_ = state.get("objective_") or resolve_objective(self.objective)

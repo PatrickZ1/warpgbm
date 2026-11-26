@@ -127,7 +127,7 @@ def _data(n=2400, f=10, k=K, seed=0, nan=True):
 
 def _multi(k=K, **kw):
     params = dict(objective="multi_regression", n_estimators=25, max_depth=4, num_bins=16,
-                  learning_rate=0.2, random_state=0, verbose=False)
+                  learning_rate=0.2, random_state=0, verbose=False, deterministic=True)
     params.update(kw)
     return WarpGBM(**params)
 

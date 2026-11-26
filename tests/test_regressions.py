@@ -164,10 +164,16 @@ def _reference_histograms(bins_fm, values, rows, feat_idx, era, E, B):
 
 @pytest.mark.parametrize("deterministic", [True, False])
 @pytest.mark.parametrize(
-    "num_eras, K, Kh",
-    [(3, 3, 3), (3, 20, 0), (500, 3, 3)],  # 500 eras exceed shared memory -> global fallback
+    "num_eras, K, Kh, window",
+    [
+        (3, 3, 3, None),
+        (3, 20, 0, None),
+        (500, 3, 3, None),  # 500 eras exceed shared memory -> global fallback
+        (500, 3, 3, 7),     # era windows of 7 eras (last window partial)
+        (40, 1, 0, 16),
+    ],
 )
-def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, deterministic):
+def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, window, deterministic):
     torch.manual_seed(0)
     N, F_master, B = 5000, 6, 33
     dev = "cuda"
@@ -177,25 +183,40 @@ def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, deterministic):
     row_weight = torch.rand(N, device=dev)
     era = torch.randint(0, num_eras, (N,), dtype=torch.int32, device=dev)
     feat_idx = torch.tensor([4, 0, 2], dtype=torch.int32, device=dev)
-    # Two segments (nodes) of sorted rows, written to slots 1 and 0
+    # Two nodes of sorted rows, written to slots 1 and 0
     perm = torch.randperm(N, device=dev)
     seg_a, seg_b = perm[:1500].sort().values, perm[1500:4000].sort().values
-    order = torch.cat([seg_a, seg_b]).to(torch.int32)
 
     model = _WarpGBM()
     model._tile_rows_ = T = 1024
     scales = torch.stack([model._device_scale(t) for t in (grad, hess, row_weight)])
     i32 = lambda v: torch.tensor(v, dtype=torch.int32, device=dev)
-    tiles = [(len(seg_a) + T - 1) // T, (len(seg_b) + T - 1) // T]
+    W = num_eras if window is None else window
+    n_blocks = -(-num_eras // W)
+    # Segments: (node, era window), rows of a window in row order
+    parts, starts, lens, slots, era0 = [], [], [], [], []
+    pos = 0
+    for slot, rows in ((1, seg_a), (0, seg_b)):
+        block = era[rows] // W
+        for b in range(n_blocks):
+            r = rows[block == b]
+            parts.append(r)
+            starts.append(pos)
+            lens.append(len(r))
+            slots.append(slot)
+            era0.append(b * W)
+            pos += len(r)
+    order = torch.cat(parts).to(torch.int32)
+    tiles = [(n + T - 1) // T for n in lens]
+    tile_offset = np.concatenate([[0], np.cumsum(tiles)]).tolist()
     C = K + Kh + 1
     hist = torch.zeros(
         (2, 3, num_eras, B, C), device=dev, dtype=torch.int64 if deterministic else torch.float32
     )
     _get_node_kernel().histogram_level(
         bins_fm, grad, hess, row_weight, order,
-        i32([0, len(seg_a)]), i32([len(seg_a), len(seg_b)]), i32([1, 0]),
-        i32([0, tiles[0], tiles[0] + tiles[1]]), feat_idx, era, hist, scales,
-        sum(tiles) + 2, T,
+        i32(starts), i32(lens), i32(slots), i32(tile_offset), i32(era0), feat_idx, era, hist,
+        scales, sum(tiles) + len(lens), T, W,
     )
     if deterministic:
         hist = _WarpGBM._acc_to_float(hist, scales, K, Kh)

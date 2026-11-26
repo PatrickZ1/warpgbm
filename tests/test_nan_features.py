@@ -161,7 +161,7 @@ def test_sign_of_nan_does_not_change_fit():
 
     def fit(X):
         return WarpGBM(objective="regression", n_estimators=10, max_depth=3, num_bins=16,
-                       random_state=0, verbose=False).fit(X, y)
+                       random_state=0, verbose=False, deterministic=True).fit(X, y)
 
     pos, neg = fit(X_pos), fit(X_neg)
     assert torch.equal(neg.bin_edges, pos.bin_edges)

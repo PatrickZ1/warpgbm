@@ -32,6 +32,7 @@ def _params(**kw):
         colsample_bytree=0.7,
         random_state=3,
         verbose=False,
+        deterministic=True,  # exact comparisons below; fast mode is tested explicitly
     )
     p.update(kw)
     return p

@@ -7,8 +7,10 @@ void launch_histogram_level(
     const at::Tensor &bins, const at::Tensor &grads, const at::Tensor &hess,
     const at::Tensor &row_weight, const at::Tensor &order, const at::Tensor &seg_start,
     const at::Tensor &seg_len, const at::Tensor &seg_slot, const at::Tensor &tile_offset,
-    const at::Tensor &feature_indices, const at::Tensor &era_indices, at::Tensor &hist,
-    const at::Tensor &scales, int64_t max_tiles, int tile_rows);
+    const at::Tensor &seg_era0, const at::Tensor &feature_indices, const at::Tensor &era_indices,
+    at::Tensor &hist, const at::Tensor &scales, int64_t max_tiles, int tile_rows, int64_t window);
+
+std::vector<int64_t> histogram_plan(int64_t W, int64_t B, int64_t C, int64_t F);
 
 void launch_node_sums(
     const at::Tensor &node_of_row, const at::Tensor &grads, const at::Tensor &hess,
@@ -20,13 +22,17 @@ void launch_sibling_subtract(at::Tensor &hist, const at::Tensor &parent, const a
 void launch_level_split(
     const at::Tensor &hist, const at::Tensor &node_active, const at::Tensor &scales,
     const c10::optional<at::Tensor> &mono_req, float min_child_weight, float min_sum_hessian,
-    float eps, int K, at::Tensor &era_gain, at::Tensor &gain, at::Tensor &agree,
+    float eps, int K, bool has_nan, bool node_rule, at::Tensor &gain, at::Tensor &agree,
     const c10::optional<at::Tensor> &mono_ok);
 
 void launch_select_split(
     const at::Tensor &gain, const at::Tensor &agree, const c10::optional<at::Tensor> &mono_ok,
-    const at::Tensor &era_gain, const at::Tensor &node_active, float min_split_gain,
-    at::Tensor &best, at::Tensor &best_gain, at::Tensor &best_era_gain);
+    const at::Tensor &node_active, float min_split_gain, bool use_agreement, at::Tensor &best);
+
+void launch_winner_era_gain(
+    const at::Tensor &hist, const at::Tensor &node_active, const at::Tensor &best,
+    const at::Tensor &scales, float min_child_weight, float min_sum_hessian, float eps, int K,
+    bool has_nan, bool node_rule, at::Tensor &best_gain, at::Tensor &best_era_gain);
 
 void launch_bin_matrix_kernel(
     at::Tensor X,           // [N, F] float32
@@ -45,10 +51,12 @@ void predict_with_forest(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("histogram_level", &launch_histogram_level, "Histograms of the nodes of a tree level (CUDA)");
+    m.def("histogram_plan", &histogram_plan, "(use_shared, chunk, FG, shared bytes) of the histogram kernel for an era window");
     m.def("node_sums", &launch_node_sums, "Gradient / hessian / weight totals per node (CUDA)");
     m.def("sibling_subtract", &launch_sibling_subtract, "Sibling histograms: parent - built child (CUDA)");
     m.def("level_split", &launch_level_split, "Split candidates of the nodes of a tree level (CUDA)");
     m.def("select_split", &launch_select_split, "Best split per node (CUDA)");
+    m.def("winner_era_gain", &launch_winner_era_gain, "Per-era gains of the chosen splits (CUDA)");
     m.def("bin_matrix", &launch_bin_matrix_kernel, "Quantile binning of a feature matrix (CUDA)");
     m.def("predict_forest", &predict_with_forest, "Predictions of a forest block with checkpoints and carried sums (CUDA)");
 }

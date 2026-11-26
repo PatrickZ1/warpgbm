@@ -28,6 +28,7 @@ def _fit(device, random_state, X, y, era):
         random_state=random_state,
         device=device,
         verbose=False,
+        deterministic=True,  # fits are compared exactly
     )
     model.fit(X, y, era_id=era, X_eval=X[:500], y_eval=y[:500], eval_every_n_trees=5)
     return model

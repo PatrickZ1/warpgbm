@@ -23,7 +23,8 @@ def _data(seed=0, n=3000, f=4, nan_frac=0.15):
 
 
 def _model(**kwargs):
-    params = dict(num_bins=NUM_BINS, n_estimators=15, max_depth=3, random_state=0, verbose=False)
+    params = dict(num_bins=NUM_BINS, n_estimators=15, max_depth=3, random_state=0, verbose=False,
+                  deterministic=True)  # exact comparisons between fits
     params.update(kwargs)
     return WarpGBM(**params)
 
