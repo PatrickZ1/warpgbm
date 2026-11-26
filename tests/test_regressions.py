@@ -173,8 +173,7 @@ def _reference_histograms(bins_fm, values, rows, feat_idx, era, E, B):
         (40, 1, 0, 16),
     ],
 )
-@pytest.mark.parametrize("presorted", [False, True])
-def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, window, deterministic, presorted):
+def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, window, deterministic):
     torch.manual_seed(0)
     N, F_master, B = 5000, 6, 33
     dev = "cuda"
@@ -214,9 +213,9 @@ def test_G_histogram_kernel_matches_reference(num_eras, K, Kh, window, determini
     hist = torch.zeros(
         (2, 3, num_eras, B, C), device=dev, dtype=torch.int64 if deterministic else torch.float32
     )
-    # Channel values and eras gathered into segment order (as WarpGBM does per level), or None
+    # Channel values and eras gathered into segment order (as WarpGBM does per level)
     vals = torch.cat([grad, hess, row_weight[:, None]], dim=1)
-    sorted_args = (vals[order.long()], era[order.long()]) if presorted else (None, None)
+    sorted_args = (vals[order.long()].contiguous(), era[order.long()].contiguous())
     _get_node_kernel().histogram_level(
         bins_fm, grad, hess, row_weight, order,
         i32(starts), i32(lens), i32(slots), i32(tile_offset), i32(era0), feat_idx, era, hist,

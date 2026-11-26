@@ -157,8 +157,6 @@ __device__ void node_bin_ok(
     __syncthreads();
 }
 
-// Most candidates handled by one lane (n_cand <= 32 * MAX_CPL)
-#define MAX_CPL 8
 
 // One block per (feature, node slot). The block's lanes form NG groups of G lanes
 // (G = min(32, next_pow2(n_cand))); group g handles eras g, g + NG, …: it builds the era's prefix
@@ -187,12 +185,15 @@ __global__ void level_split_kernel(
     if (!node_active[slot])
         return;
     const int B = p.B, C = p.C;
+    // G <= 32: groups of G lanes within warps; G > 32: one group of the whole block (many
+    // candidates: one thread per candidate, eras one after the other)
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int gpw = 32 / G;
-    const int NG = (blockDim.x >> 5) * gpw;
-    const int grp = warp * gpw + lane / G;
-    const int gl = lane % G;
+    const bool wide = G > 32;
+    const int gpw = wide ? 0 : 32 / G;
+    const int NG = wide ? 1 : (blockDim.x >> 5) * gpw;
+    const int grp = wide ? 0 : warp * gpw + lane / G;
+    const int gl = wide ? threadIdx.x : lane % G;
     const int64_t node_feat = static_cast<int64_t>(slot) * F + f;
     const T *hf = hist + node_feat * E * B * C;
 
@@ -212,15 +213,14 @@ __global__ void level_split_kernel(
         node_bin_ok(hf, E, p, scales, node_cnt, bin_ok, n_cand);
 
     const int8_t req = mono_req ? mono_req[f] : 0;
-    float gs[MAX_CPL], ds[MAX_CPL];
-    bool mok[MAX_CPL];
-#pragma unroll
-    for (int j = 0; j < MAX_CPL; ++j)
-    {
-        gs[j] = 0.0f;
-        ds[j] = 0.0f;
-        mok[j] = true;
-    }
+    // Every lane takes at most one candidate (G >= n_cand); sums over the group's eras
+    const int cand = gl;
+    const bool has_cand = cand < n_cand;
+    const int nan_left = cand >= p.Bv;
+    const int t = has_cand ? cand - nan_left * p.Bv : 0;
+    const bool ok_node = (p.node_rule && has_cand) ? bin_ok[cand] != 0 : true;
+    float gain_sum = 0.0f, dir_sum = 0.0f;
+    bool mono_ok = true;
 
     for (int e0 = 0; e0 < E; e0 += NG) // uniform trip count within a warp (for __syncwarp)
     {
@@ -228,37 +228,40 @@ __global__ void level_split_kernel(
         const bool has_era = e < E;
         if (has_era)
             era_prefix(hf + static_cast<int64_t>(e) * B * C, pre, B, C, p.K, p.Kh, scales, gl, G);
-        __syncwarp();
-        if (has_era)
+        if (wide)
+            __syncthreads();
+        else
+            __syncwarp();
+        if (has_era && has_cand)
         {
-#pragma unroll
-            for (int j = 0; j < MAX_CPL; ++j)
-            {
-                const int cand = gl + j * G;
-                if (j < CPL && cand < n_cand)
-                {
-                    const int nan_left = cand >= p.Bv;
-                    float g, d;
-                    eval_candidate(pre, cand - nan_left * p.Bv, nan_left, p, p.node_rule ? bin_ok[cand] != 0 : true, g, d);
-                    gs[j] += g;
-                    ds[j] += d;
-                    mok[j] = mok[j] && (req == 0 || d == static_cast<float>(req));
-                }
-            }
+            float g, d;
+            eval_candidate(pre, t, nan_left, p, ok_node, g, d);
+            gain_sum += g;
+            dir_sum += d;
+            mono_ok = mono_ok && (req == 0 || d == static_cast<float>(req));
         }
-        __syncwarp();
+        if (wide)
+            __syncthreads();
+        else
+            __syncwarp();
     }
-
-#pragma unroll
-    for (int j = 0; j < MAX_CPL; ++j)
+    if (NG == 1)
     {
-        const int cand = gl + j * G;
-        if (j < CPL && cand < n_cand)
+        if (has_cand)
         {
-            red_gain[grp * n_cand + cand] = gs[j];
-            red_dir[grp * n_cand + cand] = ds[j];
-            red_mono[grp * n_cand + cand] = mok[j] ? 1 : 0;
+            const int64_t o = node_feat * n_cand + cand;
+            gain_out[o] = gain_sum / static_cast<float>(E);
+            agree_out[o] = fabsf(dir_sum / static_cast<float>(E));
+            if (mono_ok_out)
+                mono_ok_out[o] = mono_ok ? 1 : 0;
         }
+        return;
+    }
+    if (has_cand)
+    {
+        red_gain[grp * n_cand + cand] = gain_sum;
+        red_dir[grp * n_cand + cand] = dir_sum;
+        red_mono[grp * n_cand + cand] = mono_ok ? 1 : 0;
     }
     __syncthreads();
     for (int cand = threadIdx.x; cand < n_cand; cand += blockDim.x)
@@ -354,7 +357,7 @@ void launch_level_split(
     const int n_cand = has_nan ? 2 * Bv : Bv;
     TORCH_CHECK(gain.dim() == 3 && gain.size(2) == n_cand && agree.sizes() == gain.sizes(),
                 "gain / agree must be [slots, F, n_cand]");
-    TORCH_CHECK(n_cand <= 32 * MAX_CPL, "too many split candidates per feature");
+    TORCH_CHECK(n_cand <= 256, "too many split candidates per feature");
     TORCH_CHECK(slots <= 65535, "at most 65535 nodes per split launch");
     if (slots == 0 || F == 0 || E == 0)
         return;
@@ -362,14 +365,16 @@ void launch_level_split(
     int device = 0;
     cudaGetDevice(&device);
     const int64_t max_shared = max_shared_split(device);
-    const int G = std::min(32, next_pow2_split(n_cand));
-    const int CPL = (n_cand + G - 1) / G;
-    const int gpw = 32 / G;
-    // Warps: enough groups for the eras (at most 8 warps), as many as fit into shared memory
-    int warps = std::max(1, std::min(8, (E + gpw - 1) / gpw));
-    while (warps > 1 && split_shared_bytes(warps * gpw, n_cand, B, C, true) > max_shared)
+    // Up to 32 candidates: groups of G lanes per era (several eras in parallel); more: one
+    // thread per candidate and one prefix buffer per block (shared memory and occupancy)
+    const bool wide = n_cand > 32;
+    const int G = wide ? ((n_cand + 31) / 32) * 32 : std::min(32, next_pow2_split(n_cand));
+    const int CPL = 1;
+    const int gpw = wide ? 0 : 32 / G;
+    int warps = wide ? G / 32 : std::max(1, std::min(8, (E + gpw - 1) / gpw));
+    while (!wide && warps > 1 && split_shared_bytes(warps * gpw, n_cand, B, C, true) > max_shared)
         --warps;
-    const int NG = warps * gpw;
+    const int NG = wide ? 1 : warps * gpw;
     const bool use_shared = split_shared_bytes(NG, n_cand, B, C, true) <= max_shared;
     const int64_t shared_bytes = split_shared_bytes(NG, n_cand, B, C, use_shared);
     TORCH_CHECK(shared_bytes <= max_shared, "split kernel needs too much shared memory");

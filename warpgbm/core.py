@@ -226,9 +226,6 @@ class WarpGBM(BaseEstimator, RegressorMixin):
     _row_major_from_level = 4
     _bins_rm = None
     _use_row_major = False
-    # Gather the rows' channel values and eras into segment order once per level (see
-    # _segment_plan); False makes the histogram kernel gather them per feature group
-    _sort_row_values = True
     _channel_values = None
     fit_stats_ = None
     # Trees: immutable blocks of rounds (warpgbm/forest.py), shared by copies, forks and slices,
@@ -1637,11 +1634,9 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         order = torch.argsort(key, stable=True)
         seg_len = self._count(key, S + 1)[:S]
         seg_start = torch.cumsum(seg_len, 0) - seg_len
-        sorted_vals = None
-        if self._sort_row_values:
-            # Channel values and eras in segment order: the histogram blocks of every feature
-            # group read them contiguously instead of gathering them per row
-            sorted_vals = (self._channel_values[order], self.era_indices[order])
+        # Channel values and eras in segment order: the histogram blocks of every feature group
+        # read them contiguously instead of gathering them per row
+        sorted_vals = (self._channel_values[order], self.era_indices[order])
         return order.to(torch.int32), seg_start, seg_len, sorted_vals
 
     def _build_histograms(self, plan, a, b, max_rows, out, grad, hess_ch, scales, d=0):
@@ -1679,8 +1674,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             T,
             self._era_window,
             self._bins_rm if (self._bins_rm is not None and d >= self._row_major_from_level) else None,
-            sorted_vals[0] if sorted_vals is not None else None,
-            sorted_vals[1] if sorted_vals is not None else None,
+            sorted_vals[0],
+            sorted_vals[1],
         )
 
     def _split_and_select(self, hist, active_u8, scales, mono_req, Kc, best, best_gain, best_era):
@@ -1905,10 +1900,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         # Checked on the host with the tree, instead of a sync per round
         finite = torch.isfinite(grad).all() & torch.isfinite(hess).all()
         # Channel values [N, C] of the histograms (grad | hess | row weight), see _segment_plan
-        self._channel_values = (
-            torch.cat([grad, hess_ch, self.row_weight_gpu[:, None]], dim=1)
-            if self._sort_row_values else None
-        )
+        self._channel_values = torch.cat([grad, hess_ch, self.row_weight_gpu[:, None]], dim=1)
         # Row-major copy of the tree's features for the histograms of deep levels
         self._bins_rm = None
         if self._use_row_major and D > self._row_major_from_level:

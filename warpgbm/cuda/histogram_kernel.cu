@@ -157,8 +157,8 @@ __global__ void histogram_level_kernel(
     const float *__restrict__ scales,
     const unsigned long long *__restrict__ bins_rm, // [N_total, F_pad / 8] packed row-major bins or nullptr
     int64_t rm_stride,                               // F_pad / 8
-    const float *__restrict__ vals_sorted,           // [len(order), C] channel values in order, or nullptr
-    const int32_t *__restrict__ era_sorted)          // [len(order)] eras in order, or nullptr
+    const float *__restrict__ vals_sorted,           // [len(order), C] channel values in order
+    const int32_t *__restrict__ era_sorted)          // [len(order)] eras in order
 {
     typedef unsigned int shared_t;
     const int tile = blockIdx.x;
@@ -183,19 +183,21 @@ __global__ void histogram_level_kernel(
     const int trash = FG * per_feature;
 
     // Era range of the tile's rows: only that part of the window is zeroed and flushed (rows
-    // sorted by era touch one or two eras per tile, whatever the window size)
+    // sorted by era touch one or two eras per tile, whatever the window size). Small windows
+    // are zeroed and flushed whole (the extra pass over the rows would cost more)
     __shared__ int s_elo, s_ehi;
     if (threadIdx.x == 0)
     {
-        s_elo = W;
-        s_ehi = -1;
+        s_elo = W < 8 ? 0 : W;
+        s_ehi = W < 8 ? W - 1 : -1;
     }
     __syncthreads();
+    if (W >= 8)
     {
         int lo = W, hi = -1;
         for (int64_t i = r0 + threadIdx.x; i < r1; i += blockDim.x)
         {
-            const int e = (era_sorted ? era_sorted[i] : era_indices[order[i]]) - era0;
+            const int e = era_sorted[i] - era0;
             lo = min(lo, e);
             hi = max(hi, e);
         }
@@ -231,9 +233,8 @@ __global__ void histogram_level_kernel(
     const int sub = lane / G; // row of this lane within a step
     const int cl = lane % G;  // first channel of this lane
 
-    // Source of every channel of this lane, resolved once: value = src[row * stride] * scale
+    // Channel values of the rows in segment order ([len(order), C]): value = vals_sorted[i * C + ch]
     const float *src[NV];
-    int stride[NV];
     float scale[NV];
     bool on[NV];
 #pragma unroll
@@ -242,30 +243,8 @@ __global__ void histogram_level_kernel(
         const int c = cl + v * G;
         const int ch = c0 + c;
         on[v] = c < cc;
-        if (vals_sorted)
-        {
-            src[v] = vals_sorted + ch;
-            stride[v] = C;
-            scale[v] = ch < K ? scales[0] : (ch < K + Kh ? scales[1] : scales[2]);
-        }
-        else if (ch < K)
-        {
-            src[v] = grads + ch;
-            stride[v] = K;
-            scale[v] = scales[0];
-        }
-        else if (ch < K + Kh)
-        {
-            src[v] = hess + (ch - K);
-            stride[v] = Kh;
-            scale[v] = scales[1];
-        }
-        else
-        {
-            src[v] = row_weight;
-            stride[v] = 1;
-            scale[v] = scales[2];
-        }
+        src[v] = vals_sorted + ch;
+        scale[v] = ch < K ? scales[0] : (ch < K + Kh ? scales[1] : scales[2]);
     }
     const int8_t *fbins[FG];
 #pragma unroll
@@ -280,10 +259,7 @@ __global__ void histogram_level_kernel(
         const int64_t i = base + lane;
         const bool in = i < r1;
         const int row = in ? order[i] : 0;
-        // Index of the row's channel values: its position in order (values gathered in order:
-        // contiguous loads) or the row itself
-        const int vidx = vals_sorted ? static_cast<int>(i) : row;
-        const int era_off = in ? ((era_sorted ? era_sorted[i] : era_indices[row]) - era0) * B * cc : 0;
+        const int era_off = in ? (era_sorted[i] - era0) * B * cc : 0;
         int bin_off[FG];
         if (bins_rm != nullptr)
         {
@@ -306,7 +282,7 @@ __global__ void histogram_level_kernel(
         {
             const int jr = j + sub;
             const int from = jr & 31;
-            const int r = __shfl_sync(0xffffffffu, vidx, from);
+            const int r = static_cast<int>(base) + (jr & 31); // position in order of the step's row
             const int eo = __shfl_sync(0xffffffffu, era_off, from);
             const bool has_row = jr < n_rows;
 
@@ -315,7 +291,7 @@ __global__ void histogram_level_kernel(
 #pragma unroll
             for (int v = 0; v < NV; ++v)
             {
-                const float x = (has_row && on[v]) ? src[v][static_cast<int64_t>(r) * stride[v]] : 0.0f;
+                const float x = (has_row && on[v]) ? src[v][static_cast<int64_t>(r) * C] : 0.0f;
                 add[v] = to_fixed32(x, scale[v]);
             }
             // Inactive lanes add 0 (no branches around the atomics)
@@ -553,7 +529,8 @@ void launch_histogram_level(
         }
         const float *vs = nullptr;
         const int32_t *es = nullptr;
-        if (vals_sorted.has_value())
+        TORCH_CHECK(vals_sorted.has_value() && era_sorted.has_value(),
+                    "histogram_level needs vals_sorted and era_sorted (channel values / eras in order)");
         {
             TORCH_CHECK(vals_sorted->is_cuda() && vals_sorted->device() == bins.device() && vals_sorted->scalar_type() == at::kFloat
                             && vals_sorted->is_contiguous() && vals_sorted->dim() == 2 && vals_sorted->size(1) == C
@@ -561,7 +538,6 @@ void launch_histogram_level(
                         "vals_sorted must be a contiguous float32 [len(order), C] tensor");
             vs = vals_sorted->data_ptr<float>();
         }
-        if (era_sorted.has_value())
         {
             TORCH_CHECK(era_sorted->is_cuda() && era_sorted->device() == bins.device() && era_sorted->scalar_type() == at::kInt
                             && era_sorted->is_contiguous() && era_sorted->numel() >= order.size(0),
