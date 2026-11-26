@@ -9,7 +9,7 @@ that index is a label, not an ordering, and never reaches the caller.
 import numpy as np
 import torch
 
-from warpgbm.cuda import _get_node_kernel
+from .cuda import _get_node_kernel
 
 MISSING_BIN = -1  # bin index of a missing (NaN) value in pre-binned data
 MIN_NUM_BINS = 2

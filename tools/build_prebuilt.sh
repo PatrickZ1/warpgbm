@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Reproducible docker build of prebuilt WarpGBM CUDA extensions (no GPU needed, needs internet).
+#
+# Usage: tools/build_prebuilt.sh [-t TORCH] [-c CUDA_FULL] [-i PIP_INDEX_URL] [-p "3.11 3.12 3.13"] [-a ARCHS]
+#
+#   -t  torch version to build against (default: 2.15.0, the PyPI default wheel = CUDA 13.2)
+#   -c  full CUDA toolkit version of the nvidia/cuda devel image; must have the same major.minor
+#       as the torch wheel's CUDA (default 13.2.1; for torch 2.7.1+cu118 use 11.8.0)
+#   -i  extra pip index url for torch (empty = PyPI; for cu118: https://download.pytorch.org/whl/cu118)
+#   -p  python versions (default "3.11 3.12 3.13")
+#   -a  TORCH_CUDA_ARCH_LIST (default depends on CUDA major: 13 -> 7.5..12.0+PTX, else 6.0..9.0+PTX)
+#
+# Examples:
+#   tools/build_prebuilt.sh                                   # latest torch, py3.11-3.13
+#   tools/build_prebuilt.sh -t 2.7.1 -c 11.8.0 -i https://download.pytorch.org/whl/cu118 -p "3.10 3.11 3.12"
+#
+# Output: warpgbm/cuda/prebuilt/torch<VER>-cu<CUDA>-cp<XY>/node_kernel.so. The tag is computed inside
+# the container from the installed torch with the same rule as warpgbm.cuda.kernel_tag().
+set -euo pipefail
+
+TORCH=2.15.0
+CUDA_FULL=13.2.1
+INDEX=""
+PYS="3.11 3.12 3.13"
+ARCHS=""
+while getopts "t:c:i:p:a:" o; do
+  case $o in
+    t) TORCH=$OPTARG ;; c) CUDA_FULL=$OPTARG ;; i) INDEX=$OPTARG ;; p) PYS=$OPTARG ;; a) ARCHS=$OPTARG ;;
+    *) exit 2 ;;
+  esac
+done
+if [ -z "$ARCHS" ]; then
+  if [ "${CUDA_FULL%%.*}" -ge 13 ]; then ARCHS="7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
+  else ARCHS="6.0;7.0;7.5;8.0;8.6;8.9;9.0+PTX"; fi
+fi
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$REPO/warpgbm/cuda/prebuilt"
+mkdir -p "$OUT"
+IMG="warpgbm-build:cuda${CUDA_FULL}"
+
+docker build -q -t "$IMG" - <<EOF
+FROM nvidia/cuda:${CUDA_FULL}-devel-ubuntu22.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential python3-pip ca-certificates && rm -rf /var/lib/apt/lists/* && pip3 install -q uv
+EOF
+
+for PY in $PYS; do
+  echo "=== torch $TORCH, CUDA $CUDA_FULL, python $PY, archs $ARCHS ($(date +%T)) ==="
+  start=$(date +%s)
+  docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp/home \
+    -v "$REPO:/src:ro" -v "$OUT:/out" \
+    -e TORCH="$TORCH" -e INDEX="$INDEX" -e PY="$PY" -e ARCHS="$ARCHS" \
+    "$IMG" bash -euo pipefail -c '
+      mkdir -p /tmp/home /tmp/work
+      uv venv -q --python "$PY" /tmp/home/env
+      export VIRTUAL_ENV=/tmp/home/env PATH=/tmp/home/env/bin:$PATH
+      EXTRA=(); [ -n "$INDEX" ] && EXTRA=(--index-url "$INDEX" --extra-index-url https://pypi.org/simple)
+      uv pip install -q "torch==${TORCH}" "${EXTRA[@]}"
+      uv pip install -q numpy ninja setuptools wheel
+      cp -r /src/setup.py /src/version.txt /src/warpgbm /tmp/work/
+      rm -rf /tmp/work/warpgbm/cuda/prebuilt
+      cd /tmp/work
+      export TORCH_CUDA_ARCH_LIST="$ARCHS" MAX_JOBS=${MAX_JOBS:-4}
+      TAG=$(python -c "import sys,torch; print(\"torch\"+torch.__version__.split(\"+\")[0]+\"-cu\"+torch.version.cuda.replace(\".\",\"\")+\"-cp%d%d\"%sys.version_info[:2])")
+      echo "tag: $TAG"
+      python setup.py build_ext --inplace
+      mkdir -p "/out/$TAG"
+      cp warpgbm/cuda/node_kernel*.so "/out/$TAG/node_kernel.so"
+      ls -l "/out/$TAG"
+    '
+  echo "=== python $PY done in $(( $(date +%s) - start )) s ==="
+done
