@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from warpgbm.metrics import softmax
+from .metrics import softmax
 
 VECTOR = "vector"
 PER_OUTPUT = "per_output"

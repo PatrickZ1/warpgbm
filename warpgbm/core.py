@@ -10,7 +10,7 @@ import numpy as np
 import pickle
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.preprocessing import LabelEncoder
-from warpgbm.metrics import (
+from .metrics import (
     Metric,
     weighted_multi_mse_torch,
     weighted_rmsle_torch,
@@ -18,7 +18,7 @@ from warpgbm.metrics import (
     weighted_accuracy_torch,
     weighted_corr_loss_torch,
 )
-from warpgbm.objectives import (
+from .objectives import (
     Objective,
     Softmax,
     PER_OUTPUT,
@@ -27,7 +27,7 @@ from warpgbm.objectives import (
     resolve_objective,
     weighted_loss,
 )
-from warpgbm.binning import (
+from .binning import (
     MAX_NUM_BINS,
     MIN_NUM_BINS,
     _bin_matrix,
@@ -38,8 +38,8 @@ from warpgbm.binning import (
     _quantile_edges,
     _to_float_gpu,
 )
-from warpgbm.cuda import _get_node_kernel
-from warpgbm.forest import (
+from .cuda import _get_node_kernel
+from .forest import (
     Block,
     ForestBuilder,
     ForestView,
