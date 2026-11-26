@@ -59,14 +59,15 @@ for PY in $PYS; do
       uv pip install -q "torch==${TORCH}" "${EXTRA[@]}"
       uv pip install -q numpy ninja setuptools wheel
       cp -r /src/setup.py /src/version.txt /src/warpgbm /tmp/work/
-      rm -rf /tmp/work/warpgbm/cuda/prebuilt
+      rm -rf /tmp/work/warpgbm/cuda/prebuilt /tmp/work/warpgbm/cuda/*.so  # no host builds
       cd /tmp/work
       export TORCH_CUDA_ARCH_LIST="$ARCHS" MAX_JOBS=${MAX_JOBS:-4}
       TAG=$(python -c "import sys,torch; print(\"torch\"+torch.__version__.split(\"+\")[0]+\"-cu\"+torch.version.cuda.replace(\".\",\"\")+\"-cp%d%d\"%sys.version_info[:2])")
       echo "tag: $TAG"
       python setup.py build_ext --inplace
       mkdir -p "/out/$TAG"
-      cp warpgbm/cuda/node_kernel*.so "/out/$TAG/node_kernel.so"
+      SUFFIX=$(python -c "import sysconfig; print(sysconfig.get_config_var(\"EXT_SUFFIX\"))")
+      cp "warpgbm/cuda/node_kernel${SUFFIX}" "/out/$TAG/node_kernel.so"
       ls -l "/out/$TAG"
     '
   echo "=== python $PY done in $(( $(date +%s) - start )) s ==="
