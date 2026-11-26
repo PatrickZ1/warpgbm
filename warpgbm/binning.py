@@ -198,6 +198,78 @@ def _prebinned_to_gpu(X, num_bins, device, name="X"):
     return bins.masked_fill_(bins == MISSING_BIN, num_bins).contiguous()
 
 
+# Row blocks of the pre-binned upload (bytes per pinned staging buffer)
+_UPLOAD_BLOCK_BYTES = 64 << 20
+
+
+def _range_stats(device):
+    """Device int32 [min, max] accumulator for the bins kernels (initial values: empty range)."""
+    return torch.tensor([127, -128], dtype=torch.int32).to(device)
+
+
+def _prebinned_to_gpu_fm(X, num_bins, device, name="X"):
+    """
+    Validated pre-binned input as the internal feature-major bins [F, N] int8 (MISSING_BIN
+    becomes the NaN bin num_bins), without an [N, F] copy on the device: C-ordered input is
+    uploaded in row blocks through two pinned staging buffers (host copy and transfer overlap) and
+    transposed on the device; for Fortran-ordered input X.T is already [F, N].
+    """
+    _check_prebinned_array(X, name)
+    N, F = X.shape
+    out = torch.empty((F, N), dtype=torch.int8, device=device)
+    if X.size == 0:
+        return out
+    if X.dtype != np.int8:
+        # Check before narrowing: int8 would wrap out-of-range values into range
+        if X.min() < MISSING_BIN or X.max() >= num_bins:
+            raise _bin_range_error(X, num_bins, name)
+    kernel = _get_node_kernel()
+    stats = _range_stats(device)
+
+    if X.flags.f_contiguous and not X.flags.c_contiguous:
+        XT = X.T  # [F, N], C-contiguous
+        block = max(1, _UPLOAD_BLOCK_BYTES // max(1, N))
+        for f0 in range(0, F, block):
+            f1 = min(F, f0 + block)
+            part = torch.from_numpy(np.ascontiguousarray(XT[f0:f1], dtype=np.int8))
+            dst = out[f0:f1]
+            dst.copy_(part)
+            kernel.bins_map(dst, MISSING_BIN, num_bins, stats)
+    else:
+        Xc = np.ascontiguousarray(X)
+        rows = max(1, min(N, _UPLOAD_BLOCK_BYTES // max(1, F)))
+        stream = torch.cuda.current_stream(device)
+        pinned = [torch.empty((rows, F), dtype=torch.int8, pin_memory=True) for _ in range(2)]
+        staged = [torch.empty((rows, F), dtype=torch.int8, device=device) for _ in range(2)]
+        done = [None, None]
+        for i, r0 in enumerate(range(0, N, rows)):
+            k = i & 1
+            n = min(rows, N - r0)
+            if done[k] is not None:
+                done[k].synchronize()  # the previous transfer from this staging buffer is done
+            np.copyto(pinned[k].numpy()[:n], Xc[r0 : r0 + n], casting="unsafe")
+            staged[k][:n].copy_(pinned[k][:n], non_blocking=True)
+            kernel.bins_to_feature_major(staged[k][:n], out, r0, MISSING_BIN, num_bins, stats)
+            done[k] = torch.cuda.Event()
+            done[k].record(stream)
+        for ev in done:
+            if ev is not None:
+                ev.synchronize()
+    lo, hi = stats.tolist()
+    if lo < MISSING_BIN or hi >= num_bins:
+        raise _bin_range_error(X, num_bins, name)
+    return out
+
+
+def _to_feature_major(bins):
+    """Internal bins [N, F] int8 on the device -> [F, N] (tiled transpose kernel)."""
+    N, F = bins.shape
+    out = torch.empty((F, N), dtype=torch.int8, device=bins.device)
+    if bins.numel():
+        _get_node_kernel().bins_to_feature_major(bins.contiguous(), out, 0, 0, 0, None)
+    return out
+
+
 def _prebinned_to_cpu(X, num_bins, name="X"):
     """CPU counterpart of _prebinned_to_gpu: validated internal int8 bins [N, F] as numpy."""
     _check_prebinned_array(X, name)

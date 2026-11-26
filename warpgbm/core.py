@@ -35,6 +35,8 @@ from warpgbm.binning import (
     _check_device,
     _prebinned_to_cpu,
     _prebinned_to_gpu,
+    _prebinned_to_gpu_fm,
+    _to_feature_major,
     _quantile_edges,
     _to_float_gpu,
 )
@@ -1147,16 +1149,14 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         self._builder = ForestBuilder(n_outputs)
 
         # ─── Train data preprocessing ───
-        self.bin_indices, self.era_indices, self.bin_edges, self.unique_eras = (
-            self.preprocess_gpu_data(X, era_id, reuse_edges=continuing)
+        # Training reads one feature at a time: feature-major bins [F, N] (coalesced reads)
+        self.bin_indices = None
+        self.bins_fm, self.era_indices, self.bin_edges, self.unique_eras = (
+            self.preprocess_gpu_data(X, era_id, reuse_edges=continuing, feature_major=True)
         )
         self.num_samples, self.num_features = X.shape
         self.num_eras = len(self.unique_eras)
         self.era_indices = self.era_indices.to(dtype=torch.int32)
-
-        # Training reads one feature at a time: feature-major bins [F, N] (coalesced reads)
-        self.bins_fm = self.bin_indices.T.contiguous()
-        self.bin_indices = None
         self._row_ids = torch.arange(self.num_samples, device=self.device)
         self._ones_i64 = torch.ones(self.num_samples, dtype=torch.int64, device=self.device)
 
@@ -1451,7 +1451,12 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         return False
 
     @_on_model_device
-    def preprocess_gpu_data(self, X_np, era_id_np, reuse_edges=False):
+    def preprocess_gpu_data(self, X_np, era_id_np, reuse_edges=False, feature_major=False):
+        """
+        (bins, era_indices, bin_edges, unique_eras) of the training data on the device; bins are
+        [N, F], or [F, N] with feature_major=True (pre-binned input is then uploaded without an
+        [N, F] device copy).
+        """
         with torch.no_grad():
             self.num_samples, self.num_features = X_np.shape
 
@@ -1462,19 +1467,25 @@ class WarpGBM(BaseEstimator, RegressorMixin):
 
             if self.prebinned_:
                 # Bin indices are used as given; there are no bin edges
-                bin_indices = _prebinned_to_gpu(X_np, self.num_bins, self.device)
-                return bin_indices, era_indices, None, unique_eras
+                if feature_major:
+                    bins = _prebinned_to_gpu_fm(X_np, self.num_bins, self.device)
+                else:
+                    bins = _prebinned_to_gpu(X_np, self.num_bins, self.device)
+                return bins, era_indices, None, unique_eras
 
             if reuse_edges and self.bin_edges is not None:
                 self.bin_edges = self.bin_edges.to(self.device)
-                bin_indices = self.bin_inference_data(X_np)
-                return bin_indices, era_indices, self.bin_edges, unique_eras
-
-            X_gpu = _to_float_gpu(X_np, self.device)
-            # NaNs are excluded from the edges and get their own bin
-            bin_edges = _quantile_edges(X_gpu, self.num_bins)
-            bin_indices = _bin_matrix(X_gpu, bin_edges, self.nan_bin)
-            return bin_indices, era_indices, bin_edges, unique_eras
+                bins = self.bin_inference_data(X_np)
+                edges = self.bin_edges
+            else:
+                X_gpu = _to_float_gpu(X_np, self.device)
+                # NaNs are excluded from the edges and get their own bin
+                edges = _quantile_edges(X_gpu, self.num_bins)
+                bins = _bin_matrix(X_gpu, edges, self.nan_bin)
+                del X_gpu
+            if feature_major:
+                bins = _to_feature_major(bins)
+            return bins, era_indices, edges, unique_eras
 
     # ─── Tree growing ───
     #

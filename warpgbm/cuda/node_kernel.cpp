@@ -40,6 +40,12 @@ void launch_bin_matrix_kernel(
     at::Tensor bin_indices, // [N, F] int8
     int nan_bin);
 
+void launch_bins_to_feature_major(
+    const at::Tensor &src, at::Tensor &dst, int64_t r0, int64_t map_from, int64_t map_to,
+    const c10::optional<at::Tensor> &stats);
+
+void launch_bins_map(at::Tensor &t, int64_t map_from, int64_t map_to, const c10::optional<at::Tensor> &stats);
+
 void predict_with_forest(
     const at::Tensor &bins, int64_t row_stride, int64_t feat_stride, int64_t num_rows,
     const at::Tensor &nodes, const at::Tensor &values, const at::Tensor &meta, const at::Tensor &lr,
@@ -58,5 +64,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("select_split", &launch_select_split, "Best split per node (CUDA)");
     m.def("winner_era_gain", &launch_winner_era_gain, "Per-era gains of the chosen splits (CUDA)");
     m.def("bin_matrix", &launch_bin_matrix_kernel, "Quantile binning of a feature matrix (CUDA)");
+    m.def("bins_to_feature_major", &launch_bins_to_feature_major, "Row block of [n, F] int8 bins into feature-major [F, N] (CUDA)");
+    m.def("bins_map", &launch_bins_map, "In-place map of one bin value with min / max statistics (CUDA)");
     m.def("predict_forest", &predict_with_forest, "Predictions of a forest block with checkpoints and carried sums (CUDA)");
 }
