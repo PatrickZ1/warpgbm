@@ -1693,8 +1693,44 @@ class WarpGBM(BaseEstimator, RegressorMixin):
 
         n_prev = n_d // 2 if hist_prev is not None else 0
         whole = (n_prev + n_d) * hist_bytes + n_d * split_bytes <= self._hist_budget
+        # Last split level: the children's histograms are not needed afterwards, so a level that
+        # does not fit can still subtract siblings, chunk by chunk of parents
+        pair_chunk = 0
+        if not whole and hist_prev is not None and d == self.max_depth - 1:
+            pair_chunk = int(
+                (self._hist_budget - n_prev * hist_bytes) // (2 * (hist_bytes + split_bytes))
+            )
         if self.fit_stats_ is not None:
-            self.fit_stats_["level_modes"][d] = "whole" if whole else "chunked"
+            self.fit_stats_["level_modes"][d] = (
+                "whole" if whole else ("chunked_subtract" if pair_chunk >= 1 else "chunked")
+            )
+        if pair_chunk >= 1:
+            pairs = counts.view(-1, 2)
+            left_smaller = (pairs[:, 0] <= pairs[:, 1]).contiguous()
+            build = torch.stack([left_smaller, ~left_smaller], dim=1).reshape(-1) & active
+            split = active.view(-1, 2)[:, 0].contiguous()
+            n_par = n_d // 2
+            for a in range(0, n_par, pair_chunk):
+                b = min(n_par, a + pair_chunk)
+                lo, hi = 2 * a, 2 * b
+                hist = torch.empty((hi - lo,) + shape, dtype=dtype, device=dev)
+                built = 2 * torch.arange(b - a, device=dev) + (~left_smaller[a:b]).long()
+                hist.index_fill_(0, built, 0)
+                in_chunk = build & (slots >= lo) & (slots < hi)
+                self._build_histograms(
+                    node, in_chunk, (slots - lo).clamp(min=0), self.num_samples // 2, hist,
+                    grad, hess_ch, scales,
+                )
+                _get_node_kernel().sibling_subtract(
+                    hist, hist_prev[a:b], left_smaller[a:b], split[a:b]
+                )
+                self._split_and_select(
+                    hist, active_u8[lo:hi], scales, mono_req, Kc, best[lo:hi], best_gain[lo:hi],
+                    best_era[lo:hi],
+                )
+                del hist
+            del hist_prev
+            return best, best_gain, best_era, None
         if whole:
             if hist_prev is None:
                 hist = torch.zeros((n_d,) + shape, dtype=dtype, device=dev)

@@ -123,6 +123,26 @@ def test_level_chunking_without_subtraction_matches(monkeypatch, no_cuda_graphs)
     assert chunked.forest == reference.forest
 
 
+def test_last_level_chunks_with_subtraction_match(monkeypatch, no_cuda_graphs):
+    # Budget of the last split level: the parents plus one pair of children, so that level is
+    # processed pair by pair with sibling subtraction (exact in fixed point: identical forest)
+    X, Y, era = _data()
+    reference = _fit(X, Y, era)
+    original = WarpGBM._level_splits
+
+    def level_splits(self, d, node, active, counts, prev, grad, hess_ch, scales, mono_req):
+        F = self.feat_indices_tree.numel()
+        hb, sb = self._level_bytes(F, grad.shape[1] + hess_ch.shape[1] + 1)
+        last = d == self.max_depth - 1 and prev[0] is not None
+        self._hist_budget = (2 ** (d - 1) * hb + 2 * (hb + sb)) if last else float("inf")
+        return original(self, d, node, active, counts, prev, grad, hess_ch, scales, mono_req)
+
+    monkeypatch.setattr(WarpGBM, "_level_splits", level_splits)
+    chunked = _fit(X, Y, era)
+    assert chunked.fit_stats_["level_modes"][chunked.max_depth - 1] == "chunked_subtract"
+    assert chunked.forest == reference.forest
+
+
 def test_unit_hessian_shortcut_matches_full_hessian():
     # Squared error without missing targets reads the hessian sums from the row-weight channel;
     # an equivalent custom loss (autograd hessian = 1) accumulates them
