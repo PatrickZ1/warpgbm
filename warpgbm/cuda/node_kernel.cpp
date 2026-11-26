@@ -8,7 +8,13 @@ void launch_histogram_level(
     const at::Tensor &row_weight, const at::Tensor &order, const at::Tensor &seg_start,
     const at::Tensor &seg_len, const at::Tensor &seg_slot, const at::Tensor &tile_offset,
     const at::Tensor &seg_era0, const at::Tensor &feature_indices, const at::Tensor &era_indices,
-    at::Tensor &hist, const at::Tensor &scales, int64_t max_tiles, int tile_rows, int64_t window);
+    at::Tensor &hist, const at::Tensor &scales, int64_t max_tiles, int tile_rows, int64_t window,
+    const c10::optional<at::Tensor> &bins_rm, const c10::optional<at::Tensor> &vals_sorted,
+    const c10::optional<at::Tensor> &era_sorted);
+
+void launch_gather_row_major(const at::Tensor &bins_fm, const at::Tensor &feat, at::Tensor &out);
+
+void launch_count_keys(const at::Tensor &keys, at::Tensor &counts);
 
 std::vector<int64_t> histogram_plan(int64_t W, int64_t B, int64_t C, int64_t F);
 
@@ -58,6 +64,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("histogram_level", &launch_histogram_level, "Histograms of the nodes of a tree level (CUDA)");
     m.def("histogram_plan", &histogram_plan, "(use_shared, chunk, FG, shared bytes) of the histogram kernel for an era window");
+    m.def("count_keys", &launch_count_keys, "counts[k] += occurrences of k in keys (CUDA)");
+    m.def("gather_row_major", &launch_gather_row_major, "Row-major [N, F_pad] bins of selected features (CUDA)");
     m.def("node_sums", &launch_node_sums, "Gradient / hessian / weight totals per node (CUDA)");
     m.def("sibling_subtract", &launch_sibling_subtract, "Sibling histograms: parent - built child (CUDA)");
     m.def("level_split", &launch_level_split, "Split candidates of the nodes of a tree level (CUDA)");

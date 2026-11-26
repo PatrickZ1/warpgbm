@@ -154,7 +154,11 @@ __global__ void histogram_level_kernel(
     typename Acc<DET>::out_t *__restrict__ hist,
     int F, int E, int W, int B, int C, int K, int Kh,
     int chunk, int G, int tile_rows,
-    const float *__restrict__ scales)
+    const float *__restrict__ scales,
+    const unsigned long long *__restrict__ bins_rm, // [N_total, F_pad / 8] packed row-major bins or nullptr
+    int64_t rm_stride,                               // F_pad / 8
+    const float *__restrict__ vals_sorted,           // [len(order), C] channel values in order, or nullptr
+    const int32_t *__restrict__ era_sorted)          // [len(order)] eras in order, or nullptr
 {
     typedef unsigned int shared_t;
     const int tile = blockIdx.x;
@@ -176,10 +180,49 @@ __global__ void histogram_level_kernel(
     shared_t *sh = reinterpret_cast<shared_t *>(shraw);
     const int era0 = seg_era0[s];
     const int per_feature = W * B * cc;
-    const int n_sh = nf * per_feature;
     const int trash = FG * per_feature;
-    for (int i = threadIdx.x; i < trash + 32 * NV; i += blockDim.x)
-        sh[i] = 0;
+
+    // Era range of the tile's rows: only that part of the window is zeroed and flushed (rows
+    // sorted by era touch one or two eras per tile, whatever the window size)
+    __shared__ int s_elo, s_ehi;
+    if (threadIdx.x == 0)
+    {
+        s_elo = W;
+        s_ehi = -1;
+    }
+    __syncthreads();
+    {
+        int lo = W, hi = -1;
+        for (int64_t i = r0 + threadIdx.x; i < r1; i += blockDim.x)
+        {
+            const int e = (era_sorted ? era_sorted[i] : era_indices[order[i]]) - era0;
+            lo = min(lo, e);
+            hi = max(hi, e);
+        }
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, off));
+            hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, off));
+        }
+        if ((threadIdx.x & 31) == 0 && hi >= 0)
+        {
+            atomicMin(&s_elo, lo);
+            atomicMax(&s_ehi, hi);
+        }
+    }
+    __syncthreads();
+    const int e_lo = s_elo;
+    const int span = (s_ehi - e_lo + 1) * B * cc; // entries per feature in the era range
+    const int base_lo = e_lo * B * cc;
+    if (span <= 0)
+        return; // no rows (cannot happen for tiles below tile_offset[S])
+    for (int i = threadIdx.x; i < FG * span; i += blockDim.x)
+    {
+        const int q = i / span;
+        sh[q * per_feature + base_lo + (i - q * span)] = 0;
+    }
+    for (int i = threadIdx.x; i < 32 * NV; i += blockDim.x)
+        sh[trash + i] = 0;
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -199,7 +242,13 @@ __global__ void histogram_level_kernel(
         const int c = cl + v * G;
         const int ch = c0 + c;
         on[v] = c < cc;
-        if (ch < K)
+        if (vals_sorted)
+        {
+            src[v] = vals_sorted + ch;
+            stride[v] = C;
+            scale[v] = ch < K ? scales[0] : (ch < K + Kh ? scales[1] : scales[2]);
+        }
+        else if (ch < K)
         {
             src[v] = grads + ch;
             stride[v] = K;
@@ -231,18 +280,33 @@ __global__ void histogram_level_kernel(
         const int64_t i = base + lane;
         const bool in = i < r1;
         const int row = in ? order[i] : 0;
-        const int era_off = in ? (era_indices[row] - era0) * B * cc : 0;
+        // Index of the row's channel values: its position in order (values gathered in order:
+        // contiguous loads) or the row itself
+        const int vidx = vals_sorted ? static_cast<int>(i) : row;
+        const int era_off = in ? ((era_sorted ? era_sorted[i] : era_indices[row]) - era0) * B * cc : 0;
         int bin_off[FG];
+        if (bins_rm != nullptr)
+        {
+            // Row-major copy of the tree's features (FG == 8): one 8-byte load holds the bins of
+            // all features of the group (scattered rows of deep nodes: one transaction, not 8)
+            const unsigned long long pk = in ? bins_rm[static_cast<int64_t>(row) * rm_stride + blockIdx.y] : 0ull;
 #pragma unroll
-        for (int q = 0; q < FG; ++q)
-            bin_off[q] = q < nf ? q * per_feature + (in ? fbins[q][row] : 0) * cc : trash;
+            for (int q = 0; q < FG; ++q)
+                bin_off[q] = q < nf ? q * per_feature + static_cast<int>((pk >> (8 * q)) & 0xffull) * cc : trash;
+        }
+        else
+        {
+#pragma unroll
+            for (int q = 0; q < FG; ++q)
+                bin_off[q] = q < nf ? q * per_feature + (in ? fbins[q][row] : 0) * cc : trash;
+        }
 
         const int n_rows = static_cast<int>(min(static_cast<int64_t>(32), r1 - base));
         for (int j = 0; j < n_rows; j += rows_per_step)
         {
             const int jr = j + sub;
             const int from = jr & 31;
-            const int r = __shfl_sync(0xffffffffu, row, from);
+            const int r = __shfl_sync(0xffffffffu, vidx, from);
             const int eo = __shfl_sync(0xffffffffu, era_off, from);
             const bool has_row = jr < n_rows;
 
@@ -268,19 +332,16 @@ __global__ void histogram_level_kernel(
     }
     __syncthreads();
 
-    // Local eras beyond E (last, partial window) have no rows and stay 0
-    const int n_eb = min(W, E - era0) * B; // (era, bin) entries of the window that exist
-    for (int i = threadIdx.x; i < n_sh; i += blockDim.x)
+    // Only the tile's era range holds sums (rows have eras in [era0 + e_lo, era0 + e_hi])
+    for (int i = threadIdx.x; i < nf * span; i += blockDim.x)
     {
-        const shared_t v = sh[i];
+        const int q = i / span;
+        const int rest = base_lo + (i - q * span);
+        const shared_t v = sh[q * per_feature + rest];
         if (v == 0u)
             continue;
-        const int q = i / per_feature;
-        const int rest = i - q * per_feature;
         const int eb = rest / cc; // local era * B + bin
         const int c = rest - eb * cc;
-        if (eb >= n_eb)
-            continue;
         typename Acc<DET>::out_t *out =
             hist + ((static_cast<int64_t>(seg_slot[s]) * F + f0 + q) * E + era0) * B * C;
         Acc<DET>::flush(&out[static_cast<int64_t>(eb) * C + c0 + c], v,
@@ -420,7 +481,11 @@ void launch_histogram_level(
     const at::Tensor &scales,          // [3] float32 fixed-point scales (grad, hess, count)
     int64_t max_tiles,                 // upper bound of tile_offset[S]
     int tile_rows,
-    int64_t window)                    // eras per segment window W (1 <= W <= E)
+    int64_t window,                    // eras per segment window W (1 <= W <= E)
+    const c10::optional<at::Tensor> &bins_rm, // [N_total, F_pad] int8 row-major bins of feature_indices
+                                              // (F_pad % 8 == 0), used if the plan has 8 features per block
+    const c10::optional<at::Tensor> &vals_sorted, // [len(order), C] float32 channel values in order
+    const c10::optional<at::Tensor> &era_sorted)  // [len(order)] int32 eras in order
 {
     const at::cuda::OptionalCUDAGuard guard(device_of(bins));
     const std::initializer_list<const at::Tensor *> tensors = {
@@ -475,11 +540,39 @@ void launch_histogram_level(
     if (plan.use_shared)
     {
         const int G = plan.G, FG = plan.FG, NV = plan.NV;
+        const unsigned long long *rm = nullptr;
+        int64_t rm_stride = 0;
+        if (bins_rm.has_value() && FG == 8)
+        {
+            TORCH_CHECK(bins_rm->is_cuda() && bins_rm->device() == bins.device() && bins_rm->scalar_type() == at::kChar
+                            && bins_rm->dim() == 2 && bins_rm->is_contiguous() && bins_rm->size(0) == N_total
+                            && bins_rm->size(1) % 8 == 0 && bins_rm->size(1) >= F,
+                        "bins_rm must be a contiguous [N, F_pad] int8 tensor with F_pad % 8 == 0");
+            rm = reinterpret_cast<const unsigned long long *>(bins_rm->data_ptr<int8_t>());
+            rm_stride = bins_rm->size(1) / 8;
+        }
+        const float *vs = nullptr;
+        const int32_t *es = nullptr;
+        if (vals_sorted.has_value())
+        {
+            TORCH_CHECK(vals_sorted->is_cuda() && vals_sorted->device() == bins.device() && vals_sorted->scalar_type() == at::kFloat
+                            && vals_sorted->is_contiguous() && vals_sorted->dim() == 2 && vals_sorted->size(1) == C
+                            && vals_sorted->size(0) >= order.size(0),
+                        "vals_sorted must be a contiguous float32 [len(order), C] tensor");
+            vs = vals_sorted->data_ptr<float>();
+        }
+        if (era_sorted.has_value())
+        {
+            TORCH_CHECK(era_sorted->is_cuda() && era_sorted->device() == bins.device() && era_sorted->scalar_type() == at::kInt
+                            && era_sorted->is_contiguous() && era_sorted->numel() >= order.size(0),
+                        "era_sorted must be a contiguous int32 [len(order)] tensor");
+            es = era_sorted->data_ptr<int32_t>();
+        }
         dim3 grid(static_cast<unsigned int>(max_tiles), (F + FG - 1) / FG, plan.n_chunks);
         const size_t shared = static_cast<size_t>(plan.shared);
 #define WARPGBM_HIST_LAUNCH(DET_, FG_, NV_)                                         \
     histogram_level_kernel<DET_, FG_, NV_><<<grid, threads, shared, stream>>>(      \
-        WARPGBM_HIST_ARGS(DET_), F, E, W, B, C, K, Kh, chunk, G, tile_rows, scales.data_ptr<float>())
+        WARPGBM_HIST_ARGS(DET_), F, E, W, B, C, K, Kh, chunk, G, tile_rows, scales.data_ptr<float>(), rm, rm_stride, vs, es)
 #define WARPGBM_HIST_NV(DET_, FG_)                                   \
     switch (NV)                                                      \
     {                                                                \
@@ -668,4 +761,113 @@ void launch_sibling_subtract(at::Tensor &hist, const at::Tensor &parent, const a
             split.data_ptr<bool>(), P, node_size);
     cudaError_t err = cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess, "WarpGBM sibling kernel failed: ", cudaGetErrorString(err));
+}
+
+
+// ─── Key counts ────────────────────────────────────────────────────────────────
+// counts[k] += number of entries of keys equal to k, for k in [0, n) (others are ignored).
+// Shared-memory counters per block when they fit, global atomics otherwise.
+__global__ void count_keys_kernel(const int32_t *__restrict__ keys, int64_t N, int n, bool use_shared,
+                                  unsigned long long *__restrict__ counts)
+{
+    extern __shared__ unsigned int sc[];
+    if (use_shared)
+    {
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            sc[i] = 0;
+        __syncthreads();
+    }
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < N; i += stride)
+    {
+        const int k = keys[i];
+        if (k < 0 || k >= n)
+            continue;
+        if (use_shared)
+            atomicAdd(&sc[k], 1u);
+        else
+            atomicAdd(&counts[k], 1ull);
+    }
+    if (use_shared)
+    {
+        __syncthreads();
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            if (sc[i])
+                atomicAdd(&counts[i], static_cast<unsigned long long>(sc[i]));
+    }
+}
+
+void launch_count_keys(const at::Tensor &keys, at::Tensor &counts)
+{
+    const at::cuda::OptionalCUDAGuard guard(device_of(keys));
+    TORCH_CHECK(keys.is_cuda() && counts.device() == keys.device(), "keys and counts must be on the same CUDA device");
+    TORCH_CHECK(keys.scalar_type() == at::kInt && keys.is_contiguous(), "keys must be contiguous int32");
+    TORCH_CHECK(counts.scalar_type() == at::kLong && counts.is_contiguous() && counts.dim() == 1, "counts must be int64 [n]");
+    const int64_t N = keys.numel();
+    const int n = static_cast<int>(counts.size(0));
+    if (N == 0 || n == 0)
+        return;
+    int device = 0;
+    cudaGetDevice(&device);
+    const size_t shared = static_cast<size_t>(n) * sizeof(unsigned int);
+    const bool use_shared = shared <= 32 * 1024;
+    const int threads = 256;
+    const int64_t max_blocks = static_cast<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount) * 8;
+    const int blocks = static_cast<int>(std::min<int64_t>((N + threads - 1) / threads, max_blocks));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    count_keys_kernel<<<blocks, threads, use_shared ? shared : 0, stream>>>(
+        keys.data_ptr<int32_t>(), N, n, use_shared,
+        reinterpret_cast<unsigned long long *>(counts.data_ptr<int64_t>()));
+    cudaError_t err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "WarpGBM count kernel failed: ", cudaGetErrorString(err));
+}
+
+
+// ─── Row-major bins of a tree's features ────────────────────────────────────────
+// out[r, j] = bins_fm[feat[j], r] for j < F, 0 for F <= j < F_pad (tiled through shared memory:
+// coalesced reads along rows, coalesced writes along features)
+__global__ void gather_row_major_kernel(const int8_t *__restrict__ bins_fm, int64_t N, const int32_t *__restrict__ feat,
+                                        int F, int F_pad, int8_t *__restrict__ out)
+{
+    __shared__ int8_t tile[32][36];
+    const int64_t r0 = static_cast<int64_t>(blockIdx.x) * 32;
+    const int j0 = blockIdx.y * 32;
+    for (int jj = threadIdx.y; jj < 32; jj += blockDim.y)
+    {
+        const int j = j0 + jj;
+        const int64_t r = r0 + threadIdx.x;
+        tile[jj][threadIdx.x] = (j < F && r < N) ? bins_fm[static_cast<int64_t>(feat[j]) * N + r] : 0;
+    }
+    __syncthreads();
+    for (int rr = threadIdx.y; rr < 32; rr += blockDim.y)
+    {
+        const int64_t r = r0 + rr;
+        const int j = j0 + threadIdx.x;
+        if (r < N && j < F_pad)
+            out[r * F_pad + j] = tile[threadIdx.x][rr];
+    }
+}
+
+void launch_gather_row_major(const at::Tensor &bins_fm, const at::Tensor &feat, at::Tensor &out)
+{
+    const at::cuda::OptionalCUDAGuard guard(device_of(bins_fm));
+    TORCH_CHECK(bins_fm.is_cuda() && feat.device() == bins_fm.device() && out.device() == bins_fm.device(),
+                "gather tensors must be on the same CUDA device");
+    TORCH_CHECK(bins_fm.dim() == 2 && bins_fm.scalar_type() == at::kChar && bins_fm.is_contiguous(), "bins_fm must be [F, N] int8");
+    TORCH_CHECK(feat.scalar_type() == at::kInt && feat.is_contiguous(), "feat must be int32");
+    TORCH_CHECK(out.dim() == 2 && out.scalar_type() == at::kChar && out.is_contiguous() && out.size(0) == bins_fm.size(1)
+                    && out.size(1) >= feat.size(0),
+                "out must be [N, F_pad >= F] int8");
+    const int64_t N = bins_fm.size(1);
+    const int F = static_cast<int>(feat.size(0));
+    const int F_pad = static_cast<int>(out.size(1));
+    if (N == 0 || F_pad == 0)
+        return;
+    dim3 grid(static_cast<unsigned int>((N + 31) / 32), (F_pad + 31) / 32);
+    dim3 block(32, 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    gather_row_major_kernel<<<grid, block, 0, stream>>>(bins_fm.data_ptr<int8_t>(), N, feat.data_ptr<int32_t>(), F, F_pad,
+                                                        out.data_ptr<int8_t>());
+    cudaError_t err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "WarpGBM gather kernel failed: ", cudaGetErrorString(err));
 }

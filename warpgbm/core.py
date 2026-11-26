@@ -221,6 +221,15 @@ class WarpGBM(BaseEstimator, RegressorMixin):
     leaf_l2_reg = None
     # Smallest number of eras for which nodes are split into era windows (see _plan_era_windows)
     _era_window_min_eras = 16
+    # Levels from which histograms read a row-major copy of the tree's features (rows of deep
+    # nodes are scattered; see _grow_tree_device); None disables the copy
+    _row_major_from_level = 4
+    _bins_rm = None
+    _use_row_major = False
+    # Gather the rows' channel values and eras into segment order once per level (see
+    # _segment_plan); False makes the histogram kernel gather them per feature group
+    _sort_row_values = True
+    _channel_values = None
     fit_stats_ = None
     # Trees: immutable blocks of rounds (warpgbm/forest.py), shared by copies, forks and slices,
     # and the rounds of the running fit (_builder)
@@ -1183,8 +1192,21 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         self._count_scale = self._device_scale(self.row_weight_gpu)
         self._has_monotone = bool(np.any(self.monotonic_constraints_vector_))
         self._mono_vec_gpu = torch.from_numpy(self.monotonic_constraints_vector_).to(self.device)
+        # Free device memory plus what PyTorch's caching allocator holds without using (the
+        # level buffers of an earlier fit are reused from there)
         free_bytes, _ = torch.cuda.mem_get_info(torch.device(self.device))
-        self._hist_budget = _HIST_MEMORY_FRACTION * free_bytes
+        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+        self._hist_budget = _HIST_MEMORY_FRACTION * (free_bytes + max(0, cached))
+        # The row-major copy of a tree's features ([N, F_tree] int8) only if it is small against
+        # the histogram budget (and the histogram kernel takes 8 features per block)
+        f_tree = max(1, int(self.colsample_bytree * self.num_features)) if self.colsample_bytree < 1 else self.num_features
+        rm_bytes = self.num_samples * (-(-f_tree // 8) * 8)
+        self._use_row_major = (
+            self._row_major_from_level is not None
+            and self._hist_fg == 8
+            and rm_bytes <= 0.25 * self._hist_budget
+        )
+        self._hist_budget -= rm_bytes if self._use_row_major else 0
         self._tree_graphs = {}
         self.fit_stats_ = {
             "has_missing": self.has_missing_,
@@ -1194,6 +1216,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             "era_blocks": self._n_era_blocks,
             "hist_features_per_block": self._hist_fg,
             "tile_rows": self._tile_rows_,
+            "row_major_bins": self._use_row_major,
             "hist_budget_bytes": int(self._hist_budget),
             # level -> "whole" (histograms of the level kept, sibling subtraction) or "chunked"
             # (built directly in chunks of nodes; see _level_splits), for the last fitted shape
@@ -1586,7 +1609,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
     def _count(self, index, n):
         """Occurrences of 0 … n-1 in index [N] (bincount without its host sync)."""
         counts = torch.zeros(n, dtype=torch.int64, device=self.device)
-        return counts.index_add_(0, index.long(), self._ones_i64[: index.numel()])
+        _get_node_kernel().count_keys(index.to(torch.int32).contiguous(), counts)
+        return counts
 
     def _level_bytes(self, num_features, num_channels):
         """(histogram bytes, split buffer bytes) per node."""
@@ -1596,36 +1620,57 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         split = num_features * n_cand * 9  # gain, agree (float32), mono_ok (uint8)
         return hist, split
 
-    def _build_histograms(self, node, build, slot_of_node, max_rows, out, grad, hess_ch, scales):
-        """Histograms of the nodes with build[j] (rows with node_of_row == j) into out[slot_of_node[j]]."""
+    def _segment_plan(self, node, build):
+        """
+        Rows of the nodes with build[j], grouped into segments (node, era window) in node order:
+        (order, seg_start, seg_len) with seg_* of length n_nodes * era_blocks. One sort per level;
+        any range of nodes is a contiguous range of segments (see _build_histograms).
+        """
         n_nodes = build.numel()
-        T = self._tile_rows_
         nEB = self._n_era_blocks
-        # Segments: one per (node, era window); the stable sort keeps rows in row order within one
         S = n_nodes * nEB
         if nEB == 1:
             key = torch.where(build[node.long()], node, S)
-            seg_slot = slot_of_node
         else:
             key = torch.where(build[node.long()], node * nEB + self._era_block, S)
-            seg_slot = slot_of_node.repeat_interleave(nEB)
-        seg_era0 = self._seg_era0_base.repeat(n_nodes)
-        order = torch.argsort(key, stable=True).to(torch.int32)
+        # The stable sort keeps rows in row order within a segment
+        order = torch.argsort(key, stable=True)
         seg_len = self._count(key, S + 1)[:S]
         seg_start = torch.cumsum(seg_len, 0) - seg_len
+        sorted_vals = None
+        if self._sort_row_values:
+            # Channel values and eras in segment order: the histogram blocks of every feature
+            # group read them contiguously instead of gathering them per row
+            sorted_vals = (self._channel_values[order], self.era_indices[order])
+        return order.to(torch.int32), seg_start, seg_len, sorted_vals
+
+    def _build_histograms(self, plan, a, b, max_rows, out, grad, hess_ch, scales, d=0):
+        """
+        Histograms of the nodes [a, b) of a segment plan into out[0 : b - a] (node j -> slot j - a;
+        nodes that are not built have no rows). max_rows bounds the rows of these nodes.
+        """
+        order, seg_start, seg_len, sorted_vals = plan
+        T = self._tile_rows_
+        nEB = self._n_era_blocks
+        n = b - a
+        S = n * nEB
+        lens = seg_len[a * nEB : b * nEB]
+        seg_slot = torch.arange(n, dtype=torch.int32, device=self.device)
+        if nEB > 1:
+            seg_slot = seg_slot.repeat_interleave(nEB)
         tile_offset = torch.zeros(S + 1, dtype=torch.int64, device=self.device)
-        tile_offset[1:] = torch.cumsum((seg_len + T - 1) // T, 0)
+        tile_offset[1:] = torch.cumsum((lens + T - 1) // T, 0)
         _get_node_kernel().histogram_level(
             self.bins_fm,
             grad,
             hess_ch,
             self.row_weight_gpu,
             order,
-            seg_start.to(torch.int32),
-            seg_len.to(torch.int32),
-            seg_slot.to(torch.int32),
+            seg_start[a * nEB : b * nEB].to(torch.int32),
+            lens.to(torch.int32),
+            seg_slot,
             tile_offset.to(torch.int32),
-            seg_era0,
+            self._seg_era0_base.repeat(n),
             self.feat_indices_tree,
             self.era_indices,
             out,
@@ -1633,6 +1678,9 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             (max_rows + T - 1) // T + S,
             T,
             self._era_window,
+            self._bins_rm if (self._bins_rm is not None and d >= self._row_major_from_level) else None,
+            sorted_vals[0] if sorted_vals is not None else None,
+            sorted_vals[1] if sorted_vals is not None else None,
         )
 
     def _split_and_select(self, hist, active_u8, scales, mono_req, Kc, best, best_gain, best_era):
@@ -1689,7 +1737,6 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         best_gain = torch.empty(n_d, dtype=torch.float32, device=dev)
         best_era = torch.empty((n_d, self.num_eras), dtype=torch.float32, device=dev)
         active_u8 = active.to(torch.uint8)
-        slots = torch.arange(n_d, dtype=torch.int32, device=dev)
 
         n_prev = n_d // 2 if hist_prev is not None else 0
         whole = (n_prev + n_d) * hist_bytes + n_d * split_bytes <= self._hist_budget
@@ -1709,6 +1756,7 @@ class WarpGBM(BaseEstimator, RegressorMixin):
             left_smaller = (pairs[:, 0] <= pairs[:, 1]).contiguous()
             build = torch.stack([left_smaller, ~left_smaller], dim=1).reshape(-1) & active
             split = active.view(-1, 2)[:, 0].contiguous()
+            plan = self._segment_plan(node, build)
             n_par = n_d // 2
             for a in range(0, n_par, pair_chunk):
                 b = min(n_par, a + pair_chunk)
@@ -1716,10 +1764,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
                 hist = torch.empty((hi - lo,) + shape, dtype=dtype, device=dev)
                 built = 2 * torch.arange(b - a, device=dev) + (~left_smaller[a:b]).long()
                 hist.index_fill_(0, built, 0)
-                in_chunk = build & (slots >= lo) & (slots < hi)
                 self._build_histograms(
-                    node, in_chunk, (slots - lo).clamp(min=0), self.num_samples // 2, hist,
-                    grad, hess_ch, scales,
+                    plan, lo, hi, self.num_samples // 2, hist, grad, hess_ch, scales, d
                 )
                 _get_node_kernel().sibling_subtract(
                     hist, hist_prev[a:b], left_smaller[a:b], split[a:b]
@@ -1734,7 +1780,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         if whole:
             if hist_prev is None:
                 hist = torch.zeros((n_d,) + shape, dtype=dtype, device=dev)
-                self._build_histograms(node, active, slots, self.num_samples, hist, grad, hess_ch, scales)
+                plan = self._segment_plan(node, active)
+                self._build_histograms(plan, 0, n_d, self.num_samples, hist, grad, hess_ch, scales, d)
             else:
                 # Build the smaller child of every split; its sibling is parent - child. Slots of
                 # inactive nodes are never read, so only the built slots are zeroed.
@@ -1744,8 +1791,9 @@ class WarpGBM(BaseEstimator, RegressorMixin):
                 hist = torch.empty((n_d,) + shape, dtype=dtype, device=dev)
                 built = 2 * torch.arange(n_d // 2, device=dev) + (~left_smaller).long()
                 hist.index_fill_(0, built, 0)
+                plan = self._segment_plan(node, build)
                 self._build_histograms(
-                    node, build, slots, self.num_samples // 2, hist, grad, hess_ch, scales
+                    plan, 0, n_d, self.num_samples // 2, hist, grad, hess_ch, scales, d
                 )
                 split = active.view(-1, 2)[:, 0].contiguous()
                 _get_node_kernel().sibling_subtract(hist, hist_prev, left_smaller, split)
@@ -1756,13 +1804,11 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         # Too large to keep a whole level: chunks of nodes, each child built directly
         del hist_prev
         chunk = max(1, int(self._hist_budget // (hist_bytes + split_bytes)))
+        plan = self._segment_plan(node, active)
         for a in range(0, n_d, chunk):
             b = min(n_d, a + chunk)
-            in_chunk = active & (slots >= a) & (slots < b)
             hist = torch.zeros((b - a,) + shape, dtype=dtype, device=dev)
-            self._build_histograms(
-                node, in_chunk, (slots - a).clamp(min=0), self.num_samples, hist, grad, hess_ch, scales
-            )
+            self._build_histograms(plan, a, b, self.num_samples, hist, grad, hess_ch, scales, d)
             self._split_and_select(
                 hist, active_u8[a:b], scales, mono_req, Kc, best[a:b], best_gain[a:b], best_era[a:b]
             )
@@ -1858,6 +1904,17 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         )
         # Checked on the host with the tree, instead of a sync per round
         finite = torch.isfinite(grad).all() & torch.isfinite(hess).all()
+        # Channel values [N, C] of the histograms (grad | hess | row weight), see _segment_plan
+        self._channel_values = (
+            torch.cat([grad, hess_ch, self.row_weight_gpu[:, None]], dim=1)
+            if self._sort_row_values else None
+        )
+        # Row-major copy of the tree's features for the histograms of deep levels
+        self._bins_rm = None
+        if self._use_row_major and D > self._row_major_from_level:
+            F_pad = -(-feats.numel() // 8) * 8
+            self._bins_rm = torch.empty((N, F_pad), dtype=torch.int8, device=dev)
+            kernel.gather_row_major(self.bins_fm, self.feat_indices_tree, self._bins_rm)
 
         node = torch.zeros(N, dtype=torch.int32, device=dev)  # node of every row at level d
         active = torch.ones(1, dtype=torch.bool, device=dev)
@@ -1936,6 +1993,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
                 constraint = torch.where(valid, self._mono_vec_gpu[f_global], 0)
             active = valid.repeat_interleave(2)
 
+        self._bins_rm = None
+        self._channel_values = None
         # Training scores: every row gets the value of its leaf
         update = leaf_val[node.long()] * self.learning_rate
         records.append(finite.double().view(1))

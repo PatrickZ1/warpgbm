@@ -231,3 +231,15 @@ def test_pickle_round_trip_many_eras():
     clone = pickle.loads(pickle.dumps(m))
     np.testing.assert_array_equal(clone.predict(X), m.predict(X))
     assert clone.fit_stats_["era_blocks"] == m.fit_stats_["era_blocks"]
+
+
+@pytest.mark.parametrize("eras, colsample", [(1, 0.5), (200, 0.8), (3, 1.0)])
+def test_row_major_bins_give_the_same_forest(eras, colsample, monkeypatch):
+    X, y, era = _data(eras=eras, f=37)  # 37 features: padded to a multiple of 8
+    kw = dict(max_depth=6, colsample_bytree=colsample)
+    with_rm = _model(**kw).fit(X, y, era_id=era)
+    assert with_rm.fit_stats_["row_major_bins"]
+    monkeypatch.setattr(WarpGBM, "_row_major_from_level", None)
+    without = _model(**kw).fit(X, y, era_id=era)
+    assert not without.fit_stats_["row_major_bins"]
+    assert with_rm.forest == without.forest
