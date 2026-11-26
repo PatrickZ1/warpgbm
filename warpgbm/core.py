@@ -1193,7 +1193,8 @@ class WarpGBM(BaseEstimator, RegressorMixin):
         # level buffers of an earlier fit are reused from there)
         free_bytes, _ = torch.cuda.mem_get_info(torch.device(self.device))
         cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        self._hist_budget = _HIST_MEMORY_FRACTION * (free_bytes + max(0, cached))
+        # Cached blocks are only partly usable for one large buffer (fragmentation): count half
+        self._hist_budget = _HIST_MEMORY_FRACTION * (free_bytes + 0.5 * max(0, cached))
         # The row-major copy of a tree's features ([N, F_tree] int8) only if it is small against
         # the histogram budget (and the histogram kernel takes 8 features per block)
         f_tree = max(1, int(self.colsample_bytree * self.num_features)) if self.colsample_bytree < 1 else self.num_features

@@ -668,6 +668,32 @@ version and a list of Python versions; `tools/make_vendor.py <dir>` writes the u
 folder (package, sources, prebuilt kernels, `VENDOR_README.md`). A prebuilt kernel only matches
 one exact torch version, so pin torch in `requirements.txt` when relying on it.
 
+**Mixed data: more bins for engineered features.** `num_bins` is one value for all features and
+`prebinned` is all or nothing. To add continuous features to 7-bin data:
+
+* bin them into the same 7 bins with `warpgbm.fit_bins(X_cont, 7)` / `apply_bins` (save the
+  edges for prediction) — no extra cost; or
+* use a larger `num_bins` for all features (e.g. 15) and bin the continuous ones into it; the
+  7-bin features keep values 0…6. Their thresholds 6…14 have an empty side or an empty bin in
+  every era, so they are never chosen: the same splits as with `num_bins=7` (test
+  `test_more_bins_than_used_never_split_on_empty_bins`). The cost is histogram width (fold 3,
+  depth 6, colsample 0.2, ms per tree):
+
+  | eras | 7 bins | 15 bins | 31 bins |
+  |---|---|---|---|
+  | 1 | 44.1 | 44.3 | 44.7 |
+  | 146 | 61.1 | 65.1 (+7 %) | 76.1 (+25 %) |
+  | 581 | 66.4 | 76.3 (+15 %) | 106.0 (+60 %) |
+
+  Per-feature bin counts (one histogram per bin-count class) are not implemented; they would
+  remove this cost but touch every level kernel.
+
+**Hedge workload** (`bench_small_wide.py`, same harness, v2.9.0 vs v2.10.0, ms per tree, best of
+3): 64 bins det 9.7 / 9.8, fast 9.3 / 9.9; depth 7 det 10.4 / 10.4, fast 8.8 / 9.0; total GPU
+kernel time of the 64-bin fast case 344 / 350 ms (within this laptop GPU's noise). The split
+kernel keeps one thread per candidate and the eras serial when a feature has more than 32
+candidates (as before); fewer candidates are evaluated for several eras in parallel.
+
 **Speed tips.** Sort rows by era when there are many eras (unsorted rows are correct but each
 tile touches most of its window: 30 instead of 13 ms per root histogram at 581 eras); pre-bin to
 int8; `deterministic=False`.
