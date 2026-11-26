@@ -501,14 +501,15 @@ This prevents overfitting to spurious correlations that only work in some time p
 WarpGBM(
     objective='regression',        # 'regression', 'multi_regression', 'binary', 'multiclass',
                                    # an Objective instance, or a per-sample loss function (y, pred) -> loss
-    num_bins=10,                   # Histogram bins for feature quantization (+1 extra bin for NaN)
+    num_bins=10,                   # Histogram bins for feature quantization (+1 extra bin for NaN when the
+                                   #   training data has missing values)
     max_depth=3,                   # Maximum tree depth
     learning_rate=0.1,             # Shrinkage rate (aka eta)
     n_estimators=100,              # Number of boosting rounds
     min_child_weight=20,           # Min sum of sample weights in a child node (~ row count)
     min_split_gain=0.0,            # Min loss reduction to split
     min_sum_hessian=1e-3,          # Min hessian sum per child for an output to contribute to the gain
-    L2_reg=1e-6,                   # L2 leaf regularization
+    L2_reg=1e-6,                   # L2 regularization: lambda in the split gain and (by default) in the leaves
     colsample_bytree=1.0,          # Feature subsample ratio per tree
     random_state=None,             # Seed of the model's own generator (fit never touches global RNGs)
     warm_start=False,              # If True, continue training from existing trees
@@ -518,16 +519,29 @@ WarpGBM(
     prebinned=None,                # True: integer X are bin indices 0..num_bins-1, -1 = missing (no binning);
                                    #   False: always quantile-bin; None: auto-detect at fit (legacy)
     record_training_loss='eval',   # training_loss at eval checkpoints ('eval'), every round ('all') or 'none'
-    deterministic=True,            # True: bit-reproducible fits (int64 fixed-point histograms);
-                                   #   False: float histograms, ~10-30% faster, results vary in the last bits
+    deterministic=False,           # True: bit-reproducible fits (int64 fixed-point histograms);
+                                   #   False (default since 2.10): float histograms, faster, less memory,
+                                   #   results may vary in the last bits between runs
+    empty_bin_rule='era',          # 'era' (default, 2.9 behaviour): a threshold whose bin is empty in an
+                                   #   era gets gain 0 / no vote in that era; 'node': empty bins are decided
+                                   #   on the whole node, so equal partitions vote equally in every era
+    leaf_l2_reg=None,              # lambda of the leaf values G / (H + lambda); None (default) = L2_reg,
+                                   #   0 = unshrunk leaves (L2_reg then only acts on the split gain)
 )
 ```
+
+`fit_stats_` (after `fit`) reports how the histograms were computed: era windows, features per
+block, tile rows, whether the data had missing values, and per tree level whether the level fit
+into the memory budget (`"whole"`) or was processed in chunks.
+
+Speed tips for many eras: rows **sorted by era** (any order works, sorted is several times faster
+with hundreds of eras), pre-binned int8 input (Fortran or C order), and `deterministic=False`.
 
 Split semantics worth knowing when tuning: `min_child_weight` applies to the row weights of a child
 **in every era**; the split gain is summed over the outputs and averaged over eras (so the scale of
 `min_split_gain` depends on K, era sizes and target variance); with several eras an era's direction
 counts only if all outputs agree, and only candidates with the node's maximal agreement qualify;
-`L2_reg` is the λ in G / (H + λ).
+`L2_reg` is the λ in G / (H + λ) (split gain, and leaf values unless `leaf_l2_reg` is set).
 
 Models can be trained on different GPUs, or concurrently in several threads, without switching
 the current device; with the same `random_state` the forests are identical to sequential fits:
@@ -713,6 +727,14 @@ Built on the shoulders of PyTorch, scikit-learn, LightGBM, XGBoost, and the CUDA
 ---
 
 ## 📝 Version History
+
+### v2.10.0
+- 🚀 Many eras: era-windowed histogram blocks (8 features per block at any era count, only the eras a block's rows touch are zeroed and flushed), split kernel parallel over eras, no `[nodes, F, E, candidates]` gain buffer. DataCrunch-shaped data (1.25M × 1150, 7 bins, colsample 0.2, GTX 1660 Ti): 581 eras depth 6 229 → 69 ms per tree, depth 8 548 → 111 ms, depth 10 854 → 192 ms; no eras 1.1–1.5× faster
+- 🌲 Deep trees: channel values gathered in segment order per level, row-major bins on deep levels, one sort per level, sibling subtraction in chunks on the last level, memory budget counts PyTorch's cached memory
+- 📥 Pre-binned upload without the `[N, F]` device copy and transpose (peak memory 2.9 → 1.6 GB for a 1.4 GB matrix); no NaN bin / NaN-left candidates when the training data has no missing values
+- 🎛️ `deterministic` now defaults to `False` (pass `deterministic=True` for bit-reproducible fits; pickles of older models keep their stored value). New `empty_bin_rule` and `leaf_l2_reg` (defaults = previous behaviour), `fit_stats_`
+- 📦 Runs without installation: relative imports, kernel loader in-place → prebuilt `.so` → JIT build (`warpgbm.cuda.kernel_info()`), `tools/make_vendor.py`, `tools/build_prebuilt.sh`
+- See docs/FORK_CHANGES.md §3.11
 
 ### v2.9.0 (Current)
 - 🧱 Compact forest storage: trees are immutable blocks of the actual nodes (no padding to the deepest round, leaf values only for the outputs a tree changes); no packed CPU caches. 17.6 KB → 0.6 KB per tree for the hedge chain, GPU cache of a depth-7 chain 802 MB → 7 MB

@@ -544,6 +544,134 @@ Tuning pattern (chains kept alive unsliced, every model predicts val + train row
 depth-7 copies): v2.8 +805 MB allocated GPU memory per chain (OOM after ~6 chains on 6 GB),
 v2.9 +6.7 MB per chain, training peak flat at ~210 MB.
 
+### 3.11 Many eras, deep trees, no-install use (v2.10.0)
+
+Driven by the DataCrunch project (`tmp/warpgbm_fork_optim/WARPGBM_FORK_PLAN.md`): 1.25M rows ×
+1150 pre-binned int8 features (bins 0…6, no missing values), K = 1 regression, rows sorted by era,
+up to 581 eras, trees up to depth 8 (and possibly deeper), tuned on Kaggle T4s; the fork should
+also run online on CrunchDAO without being installed.
+
+**Histograms.**
+
+* *Era windows.* A histogram block accumulates `[features, eras, bins, channels]` in shared
+  memory. With 581 eras the full era range only fitted for one feature per block, and every
+  8192-row tile zeroed and flushed all 581 × 8 × 2 entries while its rows touched ~4 eras. Nodes
+  are now split into segments of W consecutive eras (`_plan_era_windows`: the largest W with 8
+  features per block, balanced over the windows; 581 eras → 9 windows of 65), via the per-level
+  sort key `node * n_windows + era // W` — no data permutation. Windows are only used from 16
+  eras on and when the full range would not give 8 features per block; otherwise the kernel runs
+  as before.
+* *Era-range tiles.* A block first finds the eras of its tile's rows and zeroes / flushes only
+  that part of its window (rows sorted by era: 1–2 eras per tile, whatever the window).
+* *Sorted row values.* The rows of a node are scattered in memory at depth ≳ 2; every feature
+  group's block gathered `grad`, `row weight` and `era` per row (≈ 1.7 GB of DRAM traffic per
+  level, measured DRAM-bound with `ncu`). They are now gathered once per level into segment order
+  (`_segment_plan`) and read contiguously.
+* *Row-major bins on deep levels.* From level 4 on (`_row_major_from_level`), the histograms read
+  a per-tree row-major copy of the sampled features (`[N, F_pad]` int8, one coalesced gather per
+  tree): the 8 bins of a feature group are one 8-byte load per row. Used only if it is small
+  against the memory budget (`fit_stats_["row_major_bins"]`).
+* *Counts* (`count_keys` kernel, shared-memory counters) replace `index_add_` of ones (atomic
+  contention on a few bins: 14 % of the GPU time of a 23-era tree).
+* One segment sort per level, shared by all node chunks; the memory budget counts memory held by
+  PyTorch's caching allocator (an earlier fit's level buffers) as available; on the last split
+  level, a level that does not fit is processed in chunks of parents *with* sibling subtraction
+  (`fit_stats_["level_modes"]`: `whole` / `chunked_subtract` / `chunked`).
+* Measured but not kept: per-row 64-bit shared atomics for two channels (emulated on Turing,
+  2.5× slower); shared-atomic collisions are not a bottleneck (7 and 33 bins cost the same).
+
+**Split finding.**
+
+* No NaN bin and no NaN-left candidates when the training data has no missing values
+  (`has_missing_`, decided per fit from the uploaded bins): 7 instead of 8 bins and 7 instead
+  of 14 candidates for the DataCrunch data. Predict-time NaNs go right, as before.
+* `level_split` evaluates the eras in parallel (groups of lanes per era, candidates per lane, a
+  fixed-order reduction: deterministic), instead of one warp looping over all eras with two
+  barriers each.
+* The per-era gains `[nodes, F, E, candidates]` (2.4 GB per level at depth 7, colsample 0.5, 581
+  eras; part of the memory budget) are no longer materialised: `winner_era_gain` recomputes the
+  per-era gains of the chosen split from the histogram with the same device code (importance).
+
+**Upload.** Pre-binned data are uploaded in row blocks through pinned staging buffers and written
+feature-major by a tiled transpose kernel that also maps `-1` to the NaN bin and does the range
+check (`_prebinned_to_gpu_fm`); Fortran-ordered input uploads `X.T` directly. Before: pageable
+upload of `[N, F]`, a `bins == -1` mask and `bins.T.contiguous()` (0.84 s, 3× the matrix size).
+Raw data are binned as before and transposed with the same kernel.
+
+**Hyperparameters.** No hyperparameter was removed or reinterpreted by default.
+
+| parameter | default | old behaviour | notes |
+|---|---|---|---|
+| `deterministic` | **`False`** (was `True`) | `deterministic=True` | pickles without the attribute keep `True`. Fast mode is not bit-reproducible run to run in general (float atomics), although repeated fits were identical in the tests above |
+| `empty_bin_rule` (new) | `"era"` | `"era"` | `"node"`: a threshold whose bin is empty in one era still gets that era's gain and vote (same partition as the previous threshold there); emptiness is decided on the node. Measured on fold 3 (300 trees): prediction corr with `"era"` 0.81–0.96, weekly corr within noise, so the default was not changed |
+| `leaf_l2_reg` (new) | `None` = `L2_reg` | `None` | λ of the leaf values only; `0` gives 2.2.0-style unshrunk leaves while `L2_reg` still acts on the split gain |
+
+`fit_stats_` (new attribute, after `fit`): `has_missing`, `hist_bins`, `num_eras`,
+`era_window`, `era_blocks`, `hist_features_per_block`, `tile_rows`, `row_major_bins`,
+`hist_budget_bytes`, `level_modes`.
+
+**Measured** (GTX 1660 Ti 6 GB, laptop GPU with power / thermal throttling — differences below
+~15 % are within run-to-run noise; DataCrunch fold 3: 1.25M × 1150, 7 bins, `learning_rate` 0.1,
+`min_child_weight` 20, `deterministic=False` unless noted; ms per tree from 32 − 8 trees; v2.9.0
+built from 3e90b35 and run in the same session):
+
+| eras | depth | colsample | v2.9.0 ms/tree | v2.10.0 ms/tree | speed-up | peak GB 2.9 → 2.10 |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 0.2 | 22.4 | 14.6 | 1.5 | 2.89 → 1.60 |
+| 23 | 4 | 0.2 | 39.1 | 30.7 | 1.3 | 2.89 → 1.60 |
+| 146 | 4 | 0.2 | 63.7 | 35.4 | 1.8 | 2.89 → 1.63 |
+| 581 | 4 | 0.2 | 158.2 | 41.4 | 3.8 | 2.89 → 1.69 |
+| 1 | 6 | 0.2 | 50.1 | 45.7 | 1.1 | 2.89 → 1.89 |
+| 23 | 6 | 0.2 | 59.7 | 54.0 | 1.1 | 2.89 → 1.90 |
+| 146 | 6 | 0.2 | 109.9 | 61.7 | 1.8 | 2.89 → 1.98 |
+| 581 | 6 | 0.2 | 228.7 | 69.3 | 3.3 | 2.89 → 2.25 |
+| 581 | 6 | 0.2 (det) | 304.6 | 71.6 | 4.3 | 2.89 → 2.61 |
+| 1 | 8 | 0.2 | 67.9 | 55.5 | 1.2 | 2.89 → 1.89 |
+| 23 | 8 | 0.2 | 88.7 | 65.7 | 1.4 | 2.89 → 1.94 |
+| 146 | 8 | 0.2 | 187.6 | 85.1 | 2.2 | 2.89 → 2.25 |
+| 581 | 8 | 0.2 | 547.9 | 110.8 | 4.9 | 2.89 → 3.14 |
+| 581 | 8 | 0.2 (det) | 651.5 | 151.1 | 4.3 | 2.89 → 3.14 |
+| 1 | 6 | 0.05 | 29.0 | 21.2 | 1.4 | 2.89 → 1.68 |
+| 581 | 6 | 0.05 | 83.9 | 31.0 | 2.7 | 2.89 → 1.77 |
+| 1 | 6 | 0.5 | 89.3 | 69.6 | 1.3 | 2.89 → 1.60 |
+| 581 | 6 | 0.5 | 608.0 | 109.3 | 5.6 | 2.89 → 2.50 |
+| 1 | 10 | 0.2 | 89.3 | 68.4 | 1.3 | 2.89 → 1.90 |
+| 23 | 10 | 0.2 | 137.4 | 88.8 | 1.5 | 2.89 → 2.11 |
+| 146 | 10 | 0.2 | 407.6 | 121.0 | 3.4 | 2.89 → 3.15 |
+| 581 | 10 | 0.2 | 854.3 | 192.0 | 4.4 | 2.89 → 3.15 |
+| 1 | 12 | 0.2 | 120.8 | 81.1 | 1.5 | 2.89 → 1.93 |
+| 23 | 12 | 0.2 | 253.6 | 120.7 | 2.1 | 2.89 → 2.80 |
+
+Setup per fit (upload, binning checks, first tree) dropped from ~1.6 s to ~0.4–0.7 s. On the
+6 GB GPU the deepest levels of depth 8–10 trees with 146–581 eras do not fit into the histogram
+budget and run in chunks (no sibling subtraction there); a 16 GB T4 keeps them whole.
+`benchmarks/bench_many_eras.py` reproduces the workload with synthetic data. The small, wide
+hedge workload (`bench_small_wide.py`) uses neither windows (3 eras) nor the NaN-bin removal
+(it has NaNs).
+
+**Behaviour vs v2.9.0** (fold 3, 300 trees, `learning_rate` 0.05, colsample 0.2, fast mode,
+OOF weekly corr): 1 and 23 eras give the same predictions (corr 1.0000); with 146 / 581 eras
+the first trees have identical structure and gains equal to ~5 digits (finer fixed-point tiles),
+later trees diverge at near-ties (prediction corr 0.81 / 0.95). Weekly corr over 4 seeds:
+146 eras depth 8: 0.0411 ± 0.0008 (v2.9 0.0414 ± 0.0014); 581 eras depth 6: 0.0406 ± 0.0002
+(v2.9 0.0420 ± 0.0014) — within about one v2.9 seed standard deviation.
+
+**No-install use** (`warpgbm/cuda/__init__.py`, `tools/`): the package uses relative imports
+only, so a copy can be uploaded next to a script and imported without pip. The CUDA extension is
+loaded from, in order: the in-place build, a prebuilt `cuda/prebuilt/torch<ver>-cu<ver>-cp<py>/
+node_kernel.so` matching the running torch / CUDA / Python, or a JIT build with
+`torch.utils.cpp_extension.load` (needs nvcc + ninja; `WARPGBM_BUILD_DIR` sets the cache
+directory, e.g. inside a model directory so that a later process reuses it).
+`WARPGBM_KERNEL_SOURCE=inplace|prebuilt|jit` forces one path; `warpgbm.cuda.kernel_info()` says
+which one was used. `tools/build_prebuilt.sh` builds the prebuilt kernels in Docker for a torch
+version and a list of Python versions; `tools/make_vendor.py <dir>` writes the upload-ready
+folder (package, sources, prebuilt kernels, `VENDOR_README.md`). A prebuilt kernel only matches
+one exact torch version, so pin torch in `requirements.txt` when relying on it.
+
+**Speed tips.** Sort rows by era when there are many eras (unsorted rows are correct but each
+tile touches most of its window: 30 instead of 13 ms per root histogram at 581 eras); pre-bin to
+int8; `deterministic=False`.
+
 ---
 
 ## 4. Behaviour changes to be aware of
@@ -579,6 +707,9 @@ v2.9 +6.7 MB per chain, training peak flat at ~210 MB.
 | `copy.deepcopy` (v2.9.0) | copied everything incl. GPU caches | shares the immutable tree blocks and `bin_edges`; never copies caches |
 | save files (v2.9.0) | `"forest"` (dicts) | `"forest_blocks"`; older files load, v2.8 cannot read v2.9 files |
 | internal API (v2.9.0) | `_packed_forest`, `_pack_round`, `_pack_tree`, `_flat_forest_cpu`, `_tree_from_records`, CUDA `predict_forest(nodes [T, M, 4], leaf, out_col, ...)` | `warpgbm/forest.py` blocks, `_add_tree_from_records`, CUDA `predict_forest(nodes [n, 2], values, meta, lr, cols, K, init, base, nan_bin, ckpt, out, acc_out)` |
+| `deterministic` default (v2.10.0) | `True` | `False` (fast mode). Pickles without the attribute keep `True`; pass `deterministic=True` for bit-reproducible fits |
+| histograms (v2.10.0) | `num_bins + 1` bins, `2 · num_bins` candidates always | `num_bins` bins and candidates when the training data has no missing values; fixed-point tiles of 1024 rows for many eras (finer quantisation): forests with many eras differ from v2.9 at near-ties |
+| CUDA API (v2.10.0) | `histogram_level(..., max_tiles, tile_rows)`, `level_split(..., era_gain, ...)`, `select_split(..., era_gain, ...)` | `histogram_level(..., seg_era0, ..., window, bins_rm, vals_sorted, era_sorted)`, `level_split(..., has_nan, node_rule, ...)`, `select_split(..., use_agreement, best)`, new `winner_era_gain`, `histogram_plan`, `count_keys`, `gather_row_major`, `bins_to_feature_major`, `bins_map` |
 
 ---
 
