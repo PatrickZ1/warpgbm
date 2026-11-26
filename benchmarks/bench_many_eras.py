@@ -97,12 +97,13 @@ def main():
     preds = None
     for bins in args.bins:
         cont = args.cont_features if bins != 7 or args.cont_features else 0
-        X, y, era_all = make_data(args.rows, args.features, max(args.eras), cont_features=cont, cont_bins=bins)
+        X, y, _ = make_data(args.rows, args.features, max(args.eras), cont_features=cont, cont_bins=bins)
         for eras in args.eras:
             era = None if eras == 1 else (np.arange(args.rows) * eras // args.rows).astype(np.int32)
             for depth in args.depth:
                 for cs in args.colsample:
                     for det in ([False, True] if args.det else [False]):
+                        fit(X, y, era, 2, depth, cs, bins, det)  # warm-up (kernels, allocator)
                         t_small, _ = fit(X, y, era, 8, depth, cs, bins, det)
                         torch.cuda.empty_cache()
                         torch.cuda.reset_peak_memory_stats()
