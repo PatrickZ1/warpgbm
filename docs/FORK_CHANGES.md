@@ -668,7 +668,11 @@ cache directory for both builds, e.g. inside a model directory so that a later p
 says which one was used. `tools/build_prebuilt.sh` builds the prebuilt kernels in Docker for a
 torch version and a list of Python versions; since v2.10.1 `-o` picks the base OS of the `nvidia/cuda` image (an
 older OS means an older glibc, so the `.so` loads on more systems) and `-O` the output root, so other
-projects can build without writing into the repo. `tools/make_vendor.py <dir>` writes the
+projects can build without writing into the repo. torch comes only from the `-i` index (with PyPI as an extra index,
+uv would install PyPI's default CUDA build of the same version) and the build stops right after
+the torch install if its CUDA major.minor differs from `-c`; `-C` sets the host uv cache that is
+mounted into the container (default `~/.cache/warpgbm-build-uv`, `-C ""` = none), so retries and
+further Python versions reuse the downloaded wheels. `tools/make_vendor.py <dir>` writes the
 upload-ready folder (package, sources, prebuilt kernels, `VENDOR_README.md`); since v2.10.1 `--prebuilt-dir`
 adds kernel roots besides the repo's and `--tags` (fnmatch) selects which tags to ship. A prebuilt
 kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it. Since
