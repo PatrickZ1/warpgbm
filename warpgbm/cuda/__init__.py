@@ -23,10 +23,24 @@ _IMPORT_HINT = (
     "WarpGBM CUDA extension 'node_kernel' is not available. "
     "Build/install with CUDA-enabled PyTorch and CUDA toolkit, then run "
     "`python setup.py build_ext --inplace`, or provide a prebuilt .so under "
-    "warpgbm/cuda/prebuilt/<tag>/, or make nvcc + ninja available for a JIT build."
+    "warpgbm/cuda/prebuilt/<tag>/, or make nvcc + ninja available for a JIT build, "
+    "or nvcc + gcc for a setuptools build (no ninja needed)."
 )
 
-_SOURCE_CHOICES = ("auto", "inplace", "prebuilt", "jit")
+_SOURCE_CHOICES = ("auto", "inplace", "prebuilt", "jit", "build")
+
+# Compiles the extension with setuptools, calling nvcc and g++ directly (no ninja). Run in a
+# subprocess: setup() mutates global state and may call sys.exit.
+_BUILD_SCRIPT = r"""
+import sys
+from setuptools import setup
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+out, tmp, *sources = sys.argv[1:]
+setup(name="node_kernel", ext_modules=[CUDAExtension("node_kernel", sources)],
+      cmdclass={"build_ext": BuildExtension.with_options(use_ninja=False)},
+      script_args=["build_ext", "--build-lib", out, "--build-temp", tmp])
+"""
+_BUILD_STAMP = "build_stamp.sha1"
 
 
 def kernel_tag():
@@ -84,14 +98,24 @@ def _build_dir(tag):
     raise ImportError(f"no writable build directory among {candidates}")
 
 
-def _try_jit():
-    import shutil
-
+def _cuda_preamble():
+    """Checks for nvcc and targets the current GPU unless TORCH_CUDA_ARCH_LIST is set."""
     import torch
     from torch.utils import cpp_extension
 
     if cpp_extension.CUDA_HOME is None:
         raise ImportError("nvcc not found (torch.utils.cpp_extension.CUDA_HOME is None)")
+    if not os.environ.get("TORCH_CUDA_ARCH_LIST") and torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+
+
+def _try_jit():
+    import shutil
+
+    from torch.utils import cpp_extension
+
+    _cuda_preamble()
     if shutil.which("ninja") is None:
         # the pip 'ninja' package may only provide the binary next to the interpreter
         bindir = os.path.dirname(sys.executable)
@@ -99,9 +123,6 @@ def _try_jit():
             os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
         else:
             raise ImportError("ninja not found on PATH")
-    if not os.environ.get("TORCH_CUDA_ARCH_LIST") and torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     build_dir = _build_dir(kernel_tag())
     module = cpp_extension.load(
         name=_EXT_NAME,
@@ -112,11 +133,66 @@ def _try_jit():
     return module, os.path.join(build_dir, f"{_EXT_NAME}.so")
 
 
-_LOADERS = {"inplace": _try_inplace, "prebuilt": _try_prebuilt, "jit": _try_jit}
+def _built_sos(directory):
+    return sorted(f for f in os.listdir(directory) if f.startswith(_EXT_NAME) and f.endswith(".so"))
+
+
+def _try_build():
+    """Compiles with setuptools (nvcc + g++, no ninja) into <build dir>/setuptools; reuses the
+    result while the sources and TORCH_CUDA_ARCH_LIST are unchanged."""
+    import hashlib
+    import subprocess
+
+    _cuda_preamble()
+    build_dir = os.path.join(_build_dir(kernel_tag()), "setuptools")
+    os.makedirs(build_dir, exist_ok=True)
+    sources = [os.path.join(_HERE, s) for s in _SOURCES]
+    digest = hashlib.sha1()
+    for path in sources:
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    digest.update(os.environ.get("TORCH_CUDA_ARCH_LIST", "").encode())
+    digest = digest.hexdigest()
+
+    stamp_path = os.path.join(build_dir, _BUILD_STAMP)
+    sos = _built_sos(build_dir)
+    stamp = None
+    if os.path.exists(stamp_path):
+        with open(stamp_path) as f:
+            stamp = f.read().strip()
+    if sos and stamp == digest:
+        path = os.path.join(build_dir, sos[0])
+        return _load_so(path), path
+
+    for f in sos:
+        os.remove(os.path.join(build_dir, f))
+    if os.path.exists(stamp_path):
+        os.remove(stamp_path)
+    verbose = os.environ.get("WARPGBM_VERBOSE_BUILD", "0") == "1"
+    result = subprocess.run(
+        [sys.executable, "-c", _BUILD_SCRIPT, build_dir, os.path.join(build_dir, "tmp"), *sources],
+        cwd=build_dir,
+        capture_output=not verbose,
+        text=True,
+    )
+    if result.returncode != 0:
+        tail = ((result.stdout or "") + (result.stderr or ""))[-2000:]
+        raise ImportError(f"setuptools build failed (exit {result.returncode}) in {build_dir}:\n{tail}")
+    sos = _built_sos(build_dir)
+    if not sos:
+        raise ImportError(f"setuptools build produced no {_EXT_NAME}*.so in {build_dir}")
+    with open(stamp_path, "w") as f:
+        f.write(digest + "\n")
+    path = os.path.join(build_dir, sos[0])
+    return _load_so(path), path
+
+
+_LOADERS = {"inplace": _try_inplace, "prebuilt": _try_prebuilt, "jit": _try_jit, "build": _try_build}
 
 
 def _get_node_kernel():
-    """The compiled CUDA extension, loaded on first use (in-place, prebuilt .so, or JIT build)."""
+    """The compiled CUDA extension, loaded on first use (in-place, prebuilt .so, JIT build or
+    setuptools build)."""
     global _NODE_KERNEL
     global _NODE_KERNEL_IMPORT_ERROR
 
@@ -129,7 +205,7 @@ def _get_node_kernel():
     choice = os.environ.get("WARPGBM_KERNEL_SOURCE", "auto").strip().lower()
     if choice not in _SOURCE_CHOICES:
         raise ValueError(f"WARPGBM_KERNEL_SOURCE must be one of {_SOURCE_CHOICES}, got '{choice}'")
-    order = ["inplace", "prebuilt", "jit"] if choice == "auto" else [choice]
+    order = ["inplace", "prebuilt", "jit", "build"] if choice == "auto" else [choice]
 
     attempts = []
     for name in order:
@@ -154,6 +230,6 @@ def _get_node_kernel():
 
 def kernel_info():
     """Reports which path provided the kernel (loading it if needed): a dict with source
-    ('inplace' | 'prebuilt' | 'jit'), path, tag and the failed earlier attempts."""
+    ('inplace' | 'prebuilt' | 'jit' | 'build'), path, tag and the failed earlier attempts."""
     _get_node_kernel()
     return dict(_KERNEL_INFO)
