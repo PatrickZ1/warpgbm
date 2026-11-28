@@ -659,14 +659,19 @@ later trees diverge at near-ties (prediction corr 0.81 / 0.95). Weekly corr over
 **No-install use** (`warpgbm/cuda/__init__.py`, `tools/`): the package uses relative imports
 only, so a copy can be uploaded next to a script and imported without pip. The CUDA extension is
 loaded from, in order: the in-place build, a prebuilt `cuda/prebuilt/torch<ver>-cu<ver>-cp<py>/
-node_kernel.so` matching the running torch / CUDA / Python, or a JIT build with
-`torch.utils.cpp_extension.load` (needs nvcc + ninja; `WARPGBM_BUILD_DIR` sets the cache
-directory, e.g. inside a model directory so that a later process reuses it).
-`WARPGBM_KERNEL_SOURCE=inplace|prebuilt|jit` forces one path; `warpgbm.cuda.kernel_info()` says
-which one was used. `tools/build_prebuilt.sh` builds the prebuilt kernels in Docker for a torch
-version and a list of Python versions; `tools/make_vendor.py <dir>` writes the upload-ready
-folder (package, sources, prebuilt kernels, `VENDOR_README.md`). A prebuilt kernel only matches
-one exact torch version, so pin torch in `requirements.txt` when relying on it.
+node_kernel.so` matching the running torch / CUDA / Python, a JIT build with
+`torch.utils.cpp_extension.load` (needs nvcc + ninja), or a setuptools build that calls nvcc and
+g++ directly (`build`, no ninja needed; cached in `<build dir>/setuptools` with a stamp of the
+source hash and `TORCH_CUDA_ARCH_LIST`, rebuilt when either changes). `WARPGBM_BUILD_DIR` sets the
+cache directory for both builds, e.g. inside a model directory so that a later process reuses it.
+`WARPGBM_KERNEL_SOURCE=inplace|prebuilt|jit|build` forces one path; `warpgbm.cuda.kernel_info()`
+says which one was used. `tools/build_prebuilt.sh` builds the prebuilt kernels in Docker for a
+torch version and a list of Python versions; `-o` picks the base OS of the `nvidia/cuda` image (an
+older OS means an older glibc, so the `.so` loads on more systems) and `-O` the output root, so other
+projects can build without writing into the repo. `tools/make_vendor.py <dir>` writes the
+upload-ready folder (package, sources, prebuilt kernels, `VENDOR_README.md`); `--prebuilt-dir`
+adds kernel roots besides the repo's and `--tags` (fnmatch) selects which tags to ship. A prebuilt
+kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it.
 
 **Mixed data: more bins for engineered features.** `num_bins` is one value for all features and
 `prebinned` is all or nothing. To add continuous features to 7-bin data:

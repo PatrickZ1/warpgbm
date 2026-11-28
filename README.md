@@ -733,7 +733,7 @@ Built on the shoulders of PyTorch, scikit-learn, LightGBM, XGBoost, and the CUDA
 - 🌲 Deep trees: channel values gathered in segment order per level, row-major bins on deep levels, one sort per level, sibling subtraction in chunks on the last level, memory budget counts PyTorch's cached memory
 - 📥 Pre-binned upload without the `[N, F]` device copy and transpose (peak memory 2.9 → 1.6 GB for a 1.4 GB matrix); no NaN bin / NaN-left candidates when the training data has no missing values
 - 🎛️ `deterministic` now defaults to `False` (pass `deterministic=True` for bit-reproducible fits; pickles of older models keep their stored value). New `empty_bin_rule` and `leaf_l2_reg` (defaults = previous behaviour), `fit_stats_`
-- 📦 Runs without installation: relative imports, kernel loader in-place → prebuilt `.so` → JIT build (`warpgbm.cuda.kernel_info()`), `tools/make_vendor.py`, `tools/build_prebuilt.sh`
+- 📦 Runs without installation: relative imports, kernel loader in-place → prebuilt `.so` → JIT build → setuptools build without ninja (`warpgbm.cuda.kernel_info()`), `tools/make_vendor.py` (`--prebuilt-dir`, `--tags`), `tools/build_prebuilt.sh` (`-o` base OS, `-O` output dir)
 - See docs/FORK_CHANGES.md §3.11
 
 ### v2.9.0 (Current)
