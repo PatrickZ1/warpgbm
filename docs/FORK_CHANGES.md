@@ -544,7 +544,7 @@ Tuning pattern (chains kept alive unsliced, every model predicts val + train row
 depth-7 copies): v2.8 +805 MB allocated GPU memory per chain (OOM after ~6 chains on 6 GB),
 v2.9 +6.7 MB per chain, training peak flat at ~210 MB.
 
-### 3.11 Many eras, deep trees, no-install use (v2.10.0)
+### 3.11 Many eras, deep trees, no-install use (v2.10.0 – v2.10.2)
 
 Driven by the DataCrunch project (`tmp/warpgbm_fork_optim/WARPGBM_FORK_PLAN.md`): 1.25M rows ×
 1150 pre-binned int8 features (bins 0…6, no missing values), K = 1 regression, rows sorted by era,
@@ -660,19 +660,19 @@ later trees diverge at near-ties (prediction corr 0.81 / 0.95). Weekly corr over
 only, so a copy can be uploaded next to a script and imported without pip. The CUDA extension is
 loaded from, in order: the in-place build, a prebuilt `cuda/prebuilt/torch<ver>-cu<ver>-cp<py>/
 node_kernel.so` matching the running torch / CUDA / Python, a JIT build with
-`torch.utils.cpp_extension.load` (needs nvcc + ninja), or a setuptools build that calls nvcc and
-g++ directly (`build`, no ninja needed; cached in `<build dir>/setuptools` with a stamp of the
+`torch.utils.cpp_extension.load` (needs nvcc + ninja), or (v2.10.1) a setuptools build that calls
+nvcc and g++ directly (`build`, no ninja needed; cached in `<build dir>/setuptools` with a stamp of the
 source hash and `TORCH_CUDA_ARCH_LIST`, rebuilt when either changes). `WARPGBM_BUILD_DIR` sets the
 cache directory for both builds, e.g. inside a model directory so that a later process reuses it.
 `WARPGBM_KERNEL_SOURCE=inplace|prebuilt|jit|build` forces one path; `warpgbm.cuda.kernel_info()`
 says which one was used. `tools/build_prebuilt.sh` builds the prebuilt kernels in Docker for a
-torch version and a list of Python versions; `-o` picks the base OS of the `nvidia/cuda` image (an
+torch version and a list of Python versions; since v2.10.1 `-o` picks the base OS of the `nvidia/cuda` image (an
 older OS means an older glibc, so the `.so` loads on more systems) and `-O` the output root, so other
 projects can build without writing into the repo. `tools/make_vendor.py <dir>` writes the
-upload-ready folder (package, sources, prebuilt kernels, `VENDOR_README.md`); `--prebuilt-dir`
+upload-ready folder (package, sources, prebuilt kernels, `VENDOR_README.md`); since v2.10.1 `--prebuilt-dir`
 adds kernel roots besides the repo's and `--tags` (fnmatch) selects which tags to ship. A prebuilt
-kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it. The
-kernels include only the c10 CUDA headers (`CUDAStream.h`, `CUDAGuard.h`, `CUDAException.h`) and
+kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it. Since
+v2.10.2 the kernels include only the c10 CUDA headers (`CUDAStream.h`, `CUDAGuard.h`, `CUDAException.h`) and
 read the SM count with `cudaDeviceGetAttribute`, not `ATen/cuda/CUDAContext.h`, which pulls in the
 cuBLAS / cuSPARSE / cuSOLVER headers: a build needs only nvcc and the CUDA runtime headers, so it
 also works with minimal CUDA toolkits.

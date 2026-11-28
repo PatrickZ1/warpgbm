@@ -728,15 +728,24 @@ Built on the shoulders of PyTorch, scikit-learn, LightGBM, XGBoost, and the CUDA
 
 ## 📝 Version History
 
+### v2.10.2 (Current)
+- 🧩 CUDA kernels include only the c10 CUDA headers (no `ATen/cuda/CUDAContext.h`, which pulls in the cuBLAS / cuSPARSE / cuSOLVER headers): builds work with minimal CUDA toolkits
+- See docs/FORK_CHANGES.md §3.11
+
+### v2.10.1
+- 🔧 Fourth kernel loader `build`: setuptools compile calling nvcc + g++ directly, no ninja needed; cached in `<build dir>/<tag>/setuptools` and rebuilt when the sources or `TORCH_CUDA_ARCH_LIST` change (`WARPGBM_KERNEL_SOURCE=build`)
+- 📦 `tools/build_prebuilt.sh -o OS` (base OS of the nvidia/cuda image, older OS = older glibc) and `-O OUT_DIR` (build outside the repo); `tools/make_vendor.py --prebuilt-dir DIR` and `--tags GLOB`
+- See docs/FORK_CHANGES.md §3.11
+
 ### v2.10.0
 - 🚀 Many eras: era-windowed histogram blocks (8 features per block at any era count, only the eras a block's rows touch are zeroed and flushed), split kernel parallel over eras, no `[nodes, F, E, candidates]` gain buffer. DataCrunch-shaped data (1.25M × 1150, 7 bins, colsample 0.2, GTX 1660 Ti): 581 eras depth 6 229 → 69 ms per tree, depth 8 548 → 111 ms, depth 10 854 → 192 ms; no eras 1.1–1.5× faster
 - 🌲 Deep trees: channel values gathered in segment order per level, row-major bins on deep levels, one sort per level, sibling subtraction in chunks on the last level, memory budget counts PyTorch's cached memory
 - 📥 Pre-binned upload without the `[N, F]` device copy and transpose (peak memory 2.9 → 1.6 GB for a 1.4 GB matrix); no NaN bin / NaN-left candidates when the training data has no missing values
 - 🎛️ `deterministic` now defaults to `False` (pass `deterministic=True` for bit-reproducible fits; pickles of older models keep their stored value). New `empty_bin_rule` and `leaf_l2_reg` (defaults = previous behaviour), `fit_stats_`
-- 📦 Runs without installation: relative imports, kernel loader in-place → prebuilt `.so` → JIT build → setuptools build without ninja (`warpgbm.cuda.kernel_info()`), `tools/make_vendor.py` (`--prebuilt-dir`, `--tags`), `tools/build_prebuilt.sh` (`-o` base OS, `-O` output dir)
+- 📦 Runs without installation: relative imports, kernel loader in-place → prebuilt `.so` → JIT build (`warpgbm.cuda.kernel_info()`), `tools/make_vendor.py`, `tools/build_prebuilt.sh`
 - See docs/FORK_CHANGES.md §3.11
 
-### v2.9.0 (Current)
+### v2.9.0
 - 🧱 Compact forest storage: trees are immutable blocks of the actual nodes (no padding to the deepest round, leaf values only for the outputs a tree changes); no packed CPU caches. 17.6 KB → 0.6 KB per tree for the hedge chain, GPU cache of a depth-7 chain 802 MB → 7 MB
 - 🍴 `fork(n_new=..., **params)` and a cheap `copy.deepcopy`: copies share the parent's trees; `slice_rounds` of a fork's own rounds is zero-copy
 - 🧹 `release_prediction_cache()` and `predict(..., cache=False)`; training-only GPU tensors are released after `fit`
