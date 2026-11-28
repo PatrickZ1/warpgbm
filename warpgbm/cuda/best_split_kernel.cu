@@ -1,6 +1,7 @@
 #include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -336,7 +337,7 @@ void launch_level_split(
     at::Tensor &agree,    // [slots, F, n_cand]
     const c10::optional<at::Tensor> &mono_ok) // [slots, F, n_cand] uint8
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(hist));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(hist));
     for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&node_active, &scales, &gain, &agree})
         TORCH_CHECK(hist.is_cuda() && t->device() == hist.device(), "split kernel tensors must be on the same CUDA device");
     TORCH_CHECK(hist.dim() == 5 && hist.is_contiguous(), "hist must be a contiguous [slots, F, E, B, C] tensor");
@@ -384,7 +385,7 @@ void launch_level_split(
 
     const SplitParams p = make_params(B, C, K, has_nan, node_rule, min_child_weight, min_sum_hessian, eps);
     dim3 grid(F, slots);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const int8_t *req = mono_req.has_value() ? mono_req->data_ptr<int8_t>() : nullptr;
     uint8_t *ok = mono_ok.has_value() ? mono_ok->data_ptr<uint8_t>() : nullptr;
     float *scr = use_shared ? nullptr : scratch.data_ptr<float>();
@@ -489,7 +490,7 @@ void launch_winner_era_gain(
     at::Tensor &best_gain,      // [slots] float32
     at::Tensor &best_era_gain)  // [slots, E] float32
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(hist));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(hist));
     for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&node_active, &best, &scales, &best_gain, &best_era_gain})
         TORCH_CHECK(hist.is_cuda() && t->device() == hist.device(), "winner kernel tensors must be on the same CUDA device");
     TORCH_CHECK(hist.dim() == 5 && hist.is_contiguous(), "hist must be a contiguous [slots, F, E, B, C] tensor");
@@ -516,7 +517,7 @@ void launch_winner_era_gain(
     if (!use_shared)
         scratch = at::empty({slots, warps, B, C}, hist.options().dtype(at::kFloat));
     const SplitParams p = make_params(B, C, K, has_nan, node_rule, min_child_weight, min_sum_hessian, eps);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     float *scr = use_shared ? nullptr : scratch.data_ptr<float>();
     if (det)
         winner_era_gain_kernel<long long><<<slots, warps * 32, shared_bytes, stream>>>(
@@ -622,14 +623,14 @@ void launch_select_split(
     bool use_agreement,          // several eras
     at::Tensor &best)            // [slots] int32
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(gain));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(gain));
     for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&agree, &node_active, &best})
         TORCH_CHECK(gain.is_cuda() && t->device() == gain.device(), "select tensors must be on the same CUDA device");
     const int slots = static_cast<int>(gain.size(0));
     const int n = static_cast<int>(gain.size(1) * gain.size(2));
     if (slots == 0)
         return;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     select_split_kernel<<<slots, 256, 0, stream>>>(
         gain.data_ptr<float>(), agree.data_ptr<float>(),
         mono_ok.has_value() ? mono_ok->data_ptr<uint8_t>() : nullptr,

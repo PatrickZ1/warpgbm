@@ -1,6 +1,7 @@
 #include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -185,7 +186,7 @@ void predict_with_forest(
     const c10::optional<at::Tensor> &out,     // [P, N, K] float32 (P > 0)
     const c10::optional<at::Tensor> &acc_out) // [N, K] float32 (required for K > 32)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(bins));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(bins));
     std::vector<const at::Tensor *> tensors = {&nodes, &values, &meta, &lr, &base, &ckpt};
     for (const auto *opt : {&cols, &init, &out, &acc_out})
         if (opt->has_value())
@@ -235,7 +236,7 @@ void predict_with_forest(
 
     const int threads = 128;
     const int64_t blocks = (num_rows + threads - 1) / threads;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const int2 *nodes_ptr = reinterpret_cast<const int2 *>(nodes.data_ptr<int32_t>());
     const int4 *meta_ptr = reinterpret_cast<const int4 *>(meta.data_ptr<int32_t>());
     const int Ki = static_cast<int>(K);

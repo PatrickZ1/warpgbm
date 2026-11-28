@@ -1,8 +1,20 @@
 #include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+
+// SM count of the current device (the caller's guard has set it). Uses the CUDA runtime API
+// rather than ATen's cached device properties, so that no ATen CUDA header (which pulls in the
+// cuBLAS / cuSPARSE / cuSOLVER headers) is needed.
+static int64_t sm_count() {
+    int device = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&device));
+    int count = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+    return count;
+}
 
 // Level-wise histograms of several tree nodes in one launch.
 //
@@ -463,7 +475,7 @@ void launch_histogram_level(
     const c10::optional<at::Tensor> &vals_sorted, // [len(order), C] float32 channel values in order
     const c10::optional<at::Tensor> &era_sorted)  // [len(order)] int32 eras in order
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(bins));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(bins));
     const std::initializer_list<const at::Tensor *> tensors = {
         &grads, &hess, &row_weight, &order, &seg_start, &seg_len, &seg_slot, &tile_offset,
         &seg_era0, &feature_indices, &era_indices, &hist, &scales};
@@ -503,7 +515,7 @@ void launch_histogram_level(
     cudaGetDevice(&device);
     const HistPlan plan = plan_histogram(W, B, C, F, max_shared_bytes(device));
     int chunk = plan.chunk;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const int threads = 256;
 
 #define WARPGBM_HIST_ARGS(DET_)                                                                 \
@@ -650,7 +662,7 @@ void launch_node_sums(
     const at::Tensor &scales,      // [3]
     int tile_rows)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(node_of_row));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(node_of_row));
     for (const at::Tensor *t : std::initializer_list<const at::Tensor *>{&grads, &hess, &row_weight, &sums, &scales})
         TORCH_CHECK(node_of_row.is_cuda() && t->device() == node_of_row.device(),
                     "node_sums tensors must be on the same CUDA device");
@@ -672,7 +684,7 @@ void launch_node_sums(
     const size_t shared = static_cast<size_t>(n_nodes) * C * sizeof(unsigned int);
     const bool use_shared = shared <= static_cast<size_t>(max_shared_bytes(device));
     const int64_t blocks = (N + tile_rows - 1) / tile_rows;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     if (det)
         node_sums_kernel<true><<<blocks, 256, use_shared ? shared : 0, stream>>>(
             node_of_row.data_ptr<int32_t>(), N, grads.data_ptr<float>(), hess.data_ptr<float>(),
@@ -712,7 +724,7 @@ __global__ void sibling_subtract_kernel(
 void launch_sibling_subtract(at::Tensor &hist, const at::Tensor &parent, const at::Tensor &left_built,
                              const at::Tensor &split)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(hist));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(hist));
     TORCH_CHECK(hist.is_contiguous() && parent.is_contiguous() && hist.scalar_type() == parent.scalar_type(),
                 "hist and parent must be contiguous with the same dtype");
     TORCH_CHECK(left_built.scalar_type() == at::kBool && left_built.is_contiguous()
@@ -725,7 +737,7 @@ void launch_sibling_subtract(at::Tensor &hist, const at::Tensor &parent, const a
     const int64_t node_size = parent.numel() / P;
     const int threads = 256;
     const int64_t blocks = std::min<int64_t>((P * node_size + threads - 1) / threads, 65535);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     if (hist.scalar_type() == at::kLong)
         sibling_subtract_kernel<long long><<<blocks, threads, 0, stream>>>(
             reinterpret_cast<long long *>(hist.data_ptr<int64_t>()),
@@ -775,7 +787,7 @@ __global__ void count_keys_kernel(const int32_t *__restrict__ keys, int64_t N, i
 
 void launch_count_keys(const at::Tensor &keys, at::Tensor &counts)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(keys));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(keys));
     TORCH_CHECK(keys.is_cuda() && counts.device() == keys.device(), "keys and counts must be on the same CUDA device");
     TORCH_CHECK(keys.scalar_type() == at::kInt && keys.is_contiguous(), "keys must be contiguous int32");
     TORCH_CHECK(counts.scalar_type() == at::kLong && counts.is_contiguous() && counts.dim() == 1, "counts must be int64 [n]");
@@ -788,9 +800,9 @@ void launch_count_keys(const at::Tensor &keys, at::Tensor &counts)
     const size_t shared = static_cast<size_t>(n) * sizeof(unsigned int);
     const bool use_shared = shared <= 32 * 1024;
     const int threads = 256;
-    const int64_t max_blocks = static_cast<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount) * 8;
+    const int64_t max_blocks = sm_count() * 8;
     const int blocks = static_cast<int>(std::min<int64_t>((N + threads - 1) / threads, max_blocks));
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     count_keys_kernel<<<blocks, threads, use_shared ? shared : 0, stream>>>(
         keys.data_ptr<int32_t>(), N, n, use_shared,
         reinterpret_cast<unsigned long long *>(counts.data_ptr<int64_t>()));
@@ -826,7 +838,7 @@ __global__ void gather_row_major_kernel(const int8_t *__restrict__ bins_fm, int6
 
 void launch_gather_row_major(const at::Tensor &bins_fm, const at::Tensor &feat, at::Tensor &out)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(bins_fm));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(bins_fm));
     TORCH_CHECK(bins_fm.is_cuda() && feat.device() == bins_fm.device() && out.device() == bins_fm.device(),
                 "gather tensors must be on the same CUDA device");
     TORCH_CHECK(bins_fm.dim() == 2 && bins_fm.scalar_type() == at::kChar && bins_fm.is_contiguous(), "bins_fm must be [F, N] int8");
@@ -841,7 +853,7 @@ void launch_gather_row_major(const at::Tensor &bins_fm, const at::Tensor &feat, 
         return;
     dim3 grid(static_cast<unsigned int>((N + 31) / 32), (F_pad + 31) / 32);
     dim3 block(32, 8);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     gather_row_major_kernel<<<grid, block, 0, stream>>>(bins_fm.data_ptr<int8_t>(), N, feat.data_ptr<int32_t>(), F, F_pad,
                                                         out.data_ptr<int8_t>());
     cudaError_t err = cudaGetLastError();

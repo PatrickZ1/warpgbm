@@ -1,10 +1,22 @@
 #include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+
+// SM count of the current device (the caller's guard has set it). Uses the CUDA runtime API
+// rather than ATen's cached device properties, so that no ATen CUDA header (which pulls in the
+// cuBLAS / cuSPARSE / cuSOLVER headers) is needed.
+static int64_t sm_count() {
+    int device = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&device));
+    int count = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+    return count;
+}
 
 // Bins a whole row-major feature matrix in one launch: bin = index of the first edge > x, i.e. the
 // number of edges <= x for sorted edges; NaN -> nan_bin
@@ -50,7 +62,7 @@ void launch_bin_matrix_kernel(
 {
     // Run on the tensors' device and the current stream of that device, independent of the
     // caller's current device
-    const at::cuda::OptionalCUDAGuard guard(device_of(X));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(X));
     TORCH_CHECK(X.is_cuda() && bin_edges.device() == X.device() && bin_indices.device() == X.device(),
                 "X, bin_edges and bin_indices must be on the same CUDA device");
     TORCH_CHECK(X.dim() == 2 && X.scalar_type() == at::kFloat && X.is_contiguous(),
@@ -73,10 +85,10 @@ void launch_bin_matrix_kernel(
 
     const int threads = 256;
     const int64_t max_blocks =
-        static_cast<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount) * 32;
+        sm_count() * 32;
     const int blocks = static_cast<int>(std::min((total + threads - 1) / threads, max_blocks));
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     bin_matrix_kernel<<<blocks, threads, 0, stream>>>(
         X.data_ptr<float>(),
         bin_edges.data_ptr<float>(),
@@ -180,7 +192,7 @@ void launch_bins_to_feature_major(
     int64_t r0, int64_t map_from, int64_t map_to,
     const c10::optional<at::Tensor> &stats) // [2] int32 (min, max) or None
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(dst));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(dst));
     TORCH_CHECK(src.is_cuda() && src.device() == dst.device(), "src and dst must be on the same CUDA device");
     TORCH_CHECK(src.dim() == 2 && src.scalar_type() == at::kChar && src.is_contiguous(), "src must be a contiguous [n, F] int8 tensor");
     TORCH_CHECK(dst.dim() == 2 && dst.scalar_type() == at::kChar && dst.is_contiguous(), "dst must be a contiguous [F, N] int8 tensor");
@@ -199,7 +211,7 @@ void launch_bins_to_feature_major(
         return;
     dim3 grid(static_cast<unsigned int>((n + TP_TILE - 1) / TP_TILE), (F + TP_TILE - 1) / TP_TILE);
     dim3 block(TP_TILE, TP_ROWS);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     bins_transpose_kernel<<<grid, block, 0, stream>>>(
         src.data_ptr<int8_t>(), dst.data_ptr<int8_t>(), n, F, N, r0,
         static_cast<int>(map_from), static_cast<int>(map_to), st);
@@ -209,7 +221,7 @@ void launch_bins_to_feature_major(
 
 void launch_bins_map(at::Tensor &t, int64_t map_from, int64_t map_to, const c10::optional<at::Tensor> &stats)
 {
-    const at::cuda::OptionalCUDAGuard guard(device_of(t));
+    const c10::cuda::OptionalCUDAGuard guard(device_of(t));
     TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kChar && t.is_contiguous(), "t must be a contiguous int8 CUDA tensor");
     int *st = nullptr;
     if (stats.has_value())
@@ -221,9 +233,9 @@ void launch_bins_map(at::Tensor &t, int64_t map_from, int64_t map_to, const c10:
     if (total == 0)
         return;
     const int threads = 256;
-    const int64_t max_blocks = static_cast<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount) * 16;
+    const int64_t max_blocks = sm_count() * 16;
     const int blocks = static_cast<int>(std::min((total + threads - 1) / threads, max_blocks));
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     bins_map_kernel<<<blocks, threads, 0, stream>>>(t.data_ptr<int8_t>(), total, static_cast<int>(map_from),
                                                     static_cast<int>(map_to), st);
     cudaError_t err = cudaGetLastError();

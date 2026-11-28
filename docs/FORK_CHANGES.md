@@ -671,7 +671,11 @@ older OS means an older glibc, so the `.so` loads on more systems) and `-O` the 
 projects can build without writing into the repo. `tools/make_vendor.py <dir>` writes the
 upload-ready folder (package, sources, prebuilt kernels, `VENDOR_README.md`); `--prebuilt-dir`
 adds kernel roots besides the repo's and `--tags` (fnmatch) selects which tags to ship. A prebuilt
-kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it.
+kernel only matches one exact torch version, so pin torch in `requirements.txt` when relying on it. The
+kernels include only the c10 CUDA headers (`CUDAStream.h`, `CUDAGuard.h`, `CUDAException.h`) and
+read the SM count with `cudaDeviceGetAttribute`, not `ATen/cuda/CUDAContext.h`, which pulls in the
+cuBLAS / cuSPARSE / cuSOLVER headers: a build needs only nvcc and the CUDA runtime headers, so it
+also works with minimal CUDA toolkits.
 
 **Mixed data: more bins for engineered features.** `num_bins` is one value for all features and
 `prebinned` is all or nothing. To add continuous features to 7-bin data:
